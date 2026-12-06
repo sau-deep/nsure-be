@@ -349,7 +349,9 @@ public class SchemeRenewalService {
         double averageAge = onCover.values().stream().mapToInt(m -> Period.between(m.getDateOfBirth(),
                 year.getEndDate().plusDays(1)).getYears()).average().orElse(0);
         BigDecimal billed = em.createQuery("select coalesce(sum(i.amount + i.adjustmentAmount), 0) from SchemeInvoice i"
-                        + " where i.scheme = :s and i.periodStart >= :from and i.periodStart <= :to", BigDecimal.class)
+                        // An invoice belongs to the year its billing month ends in: the first, part month of a
+                        // year (starting mid-month) counts, and a month spanning two years is counted once.
+                        + " where i.scheme = :s and i.periodEnd >= :from and i.periodEnd <= :to", BigDecimal.class)
                 .setParameter("s", scheme).setParameter("from", year.getStartDate()).setParameter("to", year.getEndDate())
                 .getSingleResult();
         List<GroupClaim> claims = em.createQuery("select c from GroupClaim c where c.scheme = :s"
@@ -421,14 +423,28 @@ public class SchemeRenewalService {
             t.expiringFreeCover = c.getFreeCoverLimit();
             t.proposedFreeCover = freeCover.getOrDefault(c.getCode(), c.getFreeCoverLimit());
             t.cessationAge = ages.getOrDefault(c.getCode(), cessationAgeOf(c));
-            t.expiringAnnual = annual(t.cover, t.expiringRate);
-            t.proposedAnnual = annual(t.cover, t.proposedRate);
+            // Each member is priced at the category rate plus their own underwriting loading, as they are billed.
+            BigDecimal expiringAnnual = BigDecimal.ZERO;
+            BigDecimal proposedAnnual = BigDecimal.ZERO;
+            for (SchemeMember m : members) {
+                expiringAnnual = expiringAnnual.add(annual(m.getAcceptedCover(), loaded(t.expiringRate, m)));
+                proposedAnnual = proposedAnnual.add(annual(m.getAcceptedCover(), loaded(t.proposedRate, m)));
+            }
+            t.expiringAnnual = expiringAnnual;
+            t.proposedAnnual = proposedAnnual;
             expiringTotal = expiringTotal.add(t.expiringAnnual);
             proposedTotal = proposedTotal.add(t.proposedAnnual);
             em.persist(t);
         }
         version.expiringPremium = expiringTotal.setScale(2, RoundingMode.HALF_UP);
         version.annualPremium = proposedTotal.setScale(2, RoundingMode.HALF_UP);
+    }
+
+    /** A category rate with the member's underwriting loading on top, as SchemeMember.ratePerMille() bills it. */
+    private static BigDecimal loaded(BigDecimal rate, SchemeMember m) {
+        BigDecimal loading = m.getLoadingPercent();
+        return loading == null ? rate : rate.multiply(BigDecimal.ONE.add(loading.divide(BigDecimal.valueOf(100), 6,
+                RoundingMode.HALF_UP))).setScale(4, RoundingMode.HALF_UP);
     }
 
     private static BigDecimal annual(BigDecimal cover, BigDecimal rate) {

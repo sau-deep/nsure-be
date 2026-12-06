@@ -34,9 +34,13 @@ import org.springframework.transaction.annotation.Transactional;
  * or deleted. Instead one person asks for a correction with the reason and someone else approves it. Approval:
  *
  * <ul>
- *   <li>Endorsement: the policy's sum assured and premium go back to what they were before it (only when nothing has
- *       changed them since), a billed pro-rata adjustment is billed back with the opposite sign, and a PolicyChanged
- *       event names the endorsement it corrects. The endorsement is marked REVERSED and stays readable.</li>
+ *   <li>Endorsement: everything it changed goes back, from the values it recorded when it was applied: the sum
+ *       assured, premium and plan, the payer, owner, payment frequency or contact details, and any life, rider or
+ *       beneficiary it added or ended (see ServicingService.undo). Each is restored only when nothing has changed it
+ *       since. A billed pro-rata adjustment is billed back with the opposite sign, and a PolicyChanged event names the
+ *       endorsement it corrects. The endorsement is marked REVERSED and stays readable. An endorsement applied before
+ *       these values were recorded can only have its sum assured and premium put back; any other type is refused
+ *       with a reason rather than marked reversed while the change stays.</li>
  *   <li>Benefit payment: the benefit is marked REVERSED and a reversing ContractualBenefitPaid event (negative amount)
  *       posts the opposite subledger journal, so the books reconcile to the correction.</li>
  * </ul>
@@ -56,10 +60,11 @@ public class ServicingCorrections {
     private final WorkflowHistory history;
     private final PolicyWorkflow workflow;
     private final com.nsure.collections.BillingService billing;
+    private final ServicingService servicing;
 
     public ServicingCorrections(JdbcTemplate jdbc, EntityManager em, PlatformSecurityContext security,
             EvidenceChain audit, Outbox outbox, WorkflowHistory history, PolicyWorkflow workflow,
-            com.nsure.collections.BillingService billing) {
+            com.nsure.collections.BillingService billing, ServicingService servicing) {
         this.jdbc = jdbc;
         this.em = em;
         this.security = security;
@@ -68,6 +73,7 @@ public class ServicingCorrections {
         this.history = history;
         this.workflow = workflow;
         this.billing = billing;
+        this.servicing = servicing;
     }
 
     @Transactional(readOnly = true)
@@ -100,6 +106,7 @@ public class ServicingCorrections {
                 throw new ConflictException(target + " is " + e.status.toLowerCase(Locale.ROOT).replace('_', ' ')
                         + "; only an applied endorsement can be corrected.");
             }
+            requireRestorable(e);
             policyRef = e.policyRef;
         } else {
             BenefitEvent b = benefit(target);
@@ -153,11 +160,25 @@ public class ServicingCorrections {
         return view(row(ref));
     }
 
+    /**
+     * An endorsement records what it replaced when it is applied, so a correction can put every type back. One applied
+     * before that record existed holds only its old sum assured and premium: any other type of change is refused here,
+     * with the reason, rather than accepted and later marked reversed while the change stays on the policy.
+     */
+    private static void requireRestorable(Endorsement e) {
+        if (e.restoreJson == null && !ServicingService.SUM_ASSURED.equals(e.type)) {
+            throw new ConflictException(e.ref + " was applied before the values it replaced were recorded, so a"
+                    + " correction cannot put them back. Make a new endorsement on " + e.policyRef
+                    + " to change it back.");
+        }
+    }
+
     private String reverseEndorsement(String endorsementRef, String correctionRef, AppUser user) {
         Endorsement e = endorsement(endorsementRef);
         if (!ServicingService.APPLIED.equals(e.status)) {
             throw new ConflictException(endorsementRef + " is no longer applied.");
         }
+        requireRestorable(e);
         InsurancePolicy policy = workflow.policy(e.policyRef);
         em.lock(policy, LockModeType.PESSIMISTIC_WRITE);
         // Only a correction of the latest state: a later change would be silently undone otherwise.
@@ -169,6 +190,8 @@ public class ServicingCorrections {
         }
         BigDecimal sumBefore = policy.getAmount();
         BigDecimal premiumBefore = policy.getPremium();
+        // Everything else the endorsement changed (payer, owner, frequency, contact, plan, lives, rider, beneficiary).
+        String restored = servicing.undo(policy, e, correctionRef, user.getUsername());
         if (e.oldSumAssured != null) {
             policy.setAmount(e.oldSumAssured);
         }
@@ -188,8 +211,18 @@ public class ServicingCorrections {
         e.status = "REVERSED";
         e.decisionNote = clip((e.decisionNote == null ? "" : e.decisionNote + " ") + "Reversed by " + correctionRef
                 + ".", 500);
-        String effect = "Sum assured " + Money.text(sumBefore) + " → " + Money.text(policy.getAmount()) + ", premium "
-                + Money.text(premiumBefore) + " → " + Money.text(policy.getPremium()) + "." + billed;
+        // Says what was put back; the sum assured and premium are named only when they moved.
+        List<String> parts = new java.util.ArrayList<>();
+        if (!restored.isBlank()) {
+            parts.add(restored);
+        }
+        if (sumBefore != null && policy.getAmount() != null && sumBefore.compareTo(policy.getAmount()) != 0) {
+            parts.add("Sum assured " + Money.text(sumBefore) + " → " + Money.text(policy.getAmount()) + ".");
+        }
+        if (premiumBefore != null && policy.getPremium() != null && premiumBefore.compareTo(policy.getPremium()) != 0) {
+            parts.add("Premium " + Money.text(premiumBefore) + " → " + Money.text(policy.getPremium()) + ".");
+        }
+        String effect = (parts.isEmpty() ? "Nothing left to restore." : String.join(" ", parts)) + billed;
         history.record(WorkflowHistory.POLICY, e.policyRef, policy.getCustomerName(), "Endorsement Reversed",
                 policy.getStatus(), policy.getStatus(), endorsementRef + " reversed by " + correctionRef + ": " + effect,
                 user.getUsername());
@@ -274,7 +307,13 @@ public class ServicingCorrections {
 
     private static String required(JsonNode body, String field) {
         if (body == null || !body.hasNonNull(field) || body.get(field).asText().isBlank()) {
-            throw new InvalidFieldException(field, field + " is required.");
+            throw new InvalidFieldException(field, switch (field) {
+                case "targetType" -> "Choose what to correct.";
+                case "targetRef" -> "Give the reference of the record to correct.";
+                case "reason" -> "Say what was wrong.";
+                case "note" -> "Add a note for the decision.";
+                default -> "This field is required.";
+            });
         }
         return body.get(field).asText().trim();
     }

@@ -7,7 +7,9 @@ nsure:
     ocr: LIVE
     sign: LIVE
   finance:
-    gl: LIVE
+    # Finance → GL export uses the simulator, which applies accept, reject and a lost answer
+    # and reports the totals it posted. The embedded test ledger does not apply that choice.
+    gl: SIMULATOR
   payments:
     card-gateway: LIVE
   providers:

@@ -26,6 +26,22 @@ public class BusinessTime {
         return LocalDate.now(zone);
     }
 
+    /** The time now on the insurer's wall clock, for text a person reads (a document's "issued" stamp). */
+    public static java.time.LocalDateTime nowLocal() {
+        return java.time.LocalDateTime.now(zone);
+    }
+
+    /** A recorded-at time (server clock) as the insurer's wall-clock time, for text a person reads. */
+    public static java.time.LocalDateTime toLocal(java.time.LocalDateTime serverClock) {
+        return serverClock == null ? null
+                : serverClock.atZone(ZoneId.systemDefault()).withZoneSameInstant(zone).toLocalDateTime();
+    }
+
+    /** An insurer wall-clock time back on the server clock (the zone recorded-at times are kept in). */
+    public static java.time.LocalDateTime toServer(java.time.LocalDateTime local) {
+        return local == null ? null : local.atZone(zone).withZoneSameInstant(ZoneId.systemDefault()).toLocalDateTime();
+    }
+
     /** The insurer's time zone. */
     public static ZoneId zone() {
         return zone;

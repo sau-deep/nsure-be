@@ -325,6 +325,158 @@ class ServicingApiTest {
                 .andExpect(jsonPath("$.checks[?(@.name == 'Policy Active')].result").value("Fail"));
     }
 
+    /**
+     * NS-IL03-006: an approved correction puts back everything its endorsement changed, from the values recorded when
+     * it was applied, and its effect says what was restored. A later change of the same thing blocks the correction,
+     * and an endorsement applied before those values were recorded is refused rather than marked reversed.
+     */
+    @Test
+    void aCorrectionPutsBackWhatEachKindOfEndorsementChanged() throws Exception {
+        String policy = activePolicy("Kabo Correction", "Term Life", "Bronze", "");
+        String base = "/servicing/policies/" + policy;
+
+        // Payer: back to the policyholder.
+        String payer = endorse(base, "{\"type\":\"PAYER\",\"payerName\":\"Kabelo Payer\",\"payerRelationship\":\"Spouse\","
+                + "\"reason\":\"Spouse now pays\"}");
+        mockMvc.perform(get(base).with(signedIn("admin", "password")))
+                .andExpect(jsonPath("$.policy.payerName").value("Kabelo Payer"));
+        correct(payer).andExpect(jsonPath("$.effect").value(containsString("Payer restored: the policyholder")));
+        mockMvc.perform(get(base).with(signedIn("admin", "password")))
+                .andExpect(jsonPath("$.policy.payerName").doesNotExist())
+                .andExpect(jsonPath("$.endorsements[?(@.ref == '" + payer + "')].status").value(hasItem("REVERSED")));
+
+        // Payment frequency: back to monthly.
+        String frequency = endorse(base, "{\"type\":\"FREQUENCY\",\"frequency\":\"ANNUAL\",\"reason\":\"Pays yearly\"}");
+        correct(frequency).andExpect(jsonPath("$.effect").value(containsString("again")));
+        mockMvc.perform(get(base).with(signedIn("admin", "password")))
+                .andExpect(jsonPath("$.policy.premiumFrequency").value("MONTHLY"));
+
+        // Contact details: the policyholder's earlier email comes back.
+        String customer = JsonPath.read(mockMvc.perform(get(base).with(signedIn("admin", "password")))
+                .andReturn().getResponse().getContentAsString(), "$.policy.customerRef");
+        String emailBefore = email(customer);
+        String contact = endorse(base, "{\"type\":\"CONTACT\",\"email\":\"kabo.new@example.com\",\"reason\":\"New email\"}");
+        assertThat(email(customer)).isEqualTo("kabo.new@example.com");
+        correct(contact).andExpect(jsonPath("$.effect").value(containsString("Contact details restored")));
+        assertThat(email(customer)).isEqualTo(emailBefore);
+
+        // Beneficiary: the one added is removed again.
+        String beneficiary = endorse(base, "{\"type\":\"BENEFICIARY\",\"fullName\":\"Mpho Added\",\"relationship\":\"Sibling\","
+                + "\"reason\":\"Add a sibling\"}");
+        correct(beneficiary).andExpect(jsonPath("$.effect").value(containsString("Mpho Added removed as a beneficiary")));
+        mockMvc.perform(get(base).with(signedIn("admin", "password")))
+                .andExpect(jsonPath("$.beneficiaryHistory[?(@.fullName == 'Mpho Added')].removedFrom").value(
+                        hasItem(LocalDate.now().toString())));
+
+        // Sum assured with a new plan: cover, premium and the plan itself go back.
+        String increase = endorse(base, "{\"type\":\"SUM_ASSURED\",\"tier\":\"Silver\",\"reason\":\"More cover\"}");
+        decide(increase, "underwriter");
+        correct(increase).andExpect(jsonPath("$.effect").value(containsString("Plan restored: Bronze")));
+        mockMvc.perform(get(base).with(signedIn("admin", "password")))
+                .andExpect(jsonPath("$.policy.sumAssured").value(250000.0))
+                .andExpect(jsonPath("$.policy.tier").value("Bronze"));
+
+        // Rider: taken off and its premium removed.
+        double premium = ((Number) JsonPath.read(mockMvc.perform(get(base).with(signedIn("admin", "password")))
+                .andReturn().getResponse().getContentAsString(), "$.policy.premium")).doubleValue();
+        String rider = endorse(base, "{\"type\":\"RIDER\",\"riderCode\":\"ADB\",\"monthlyPremium\":\"15.00\","
+                + "\"reason\":\"Accidental death rider\"}");
+        decide(rider, "underwriter");
+        correct(rider).andExpect(jsonPath("$.effect").value(containsString("Rider ADB taken off")));
+        mockMvc.perform(get(base).with(signedIn("admin", "password")))
+                .andExpect(jsonPath("$.policy.premium").value(premium));
+        assertThat(jdbc.queryForObject("select count(*) from pol_rider where endorsement_ref = ? and ended_on is not null",
+                Integer.class, rider)).isEqualTo(1);
+
+        // Ownership: back to the first owner.
+        String other = JsonPath.read(mockMvc.perform(json(post("/portfolio/customers"), "admin", "{\"name\":\"New Owner\","
+                        + "\"email\":\"new.owner.corr@example.com\",\"phone\":\"+267 71 900 777\",\"dateOfBirth\":\""
+                        + LocalDate.now().minusYears(40) + "\"}")).andReturn().getResponse().getContentAsString(), "$.id");
+        mockMvc.perform(post("/portfolio/customers/" + other + "/kyc").with(signedIn("admin", "password")));
+        String owner = endorse(base, "{\"type\":\"OWNERSHIP\",\"newCustomerRef\":\"" + other + "\",\"reason\":\"Policy given to a family member\"}");
+        decide(owner, "secadmin");
+        mockMvc.perform(get(base).with(signedIn("admin", "password")))
+                .andExpect(jsonPath("$.policy.customerRef").value(other));
+        correct(owner).andExpect(jsonPath("$.effect").value(containsString("Owner restored: Kabo Correction")));
+        mockMvc.perform(get(base).with(signedIn("admin", "password")))
+                .andExpect(jsonPath("$.policy.customerRef").value(customer));
+
+        // A later change of the same thing blocks correcting the earlier one.
+        String first = endorse(base, "{\"type\":\"PAYER\",\"payerName\":\"First Payer\",\"payerRelationship\":\"Parent\","
+                + "\"reason\":\"Parent pays\"}");
+        endorse(base, "{\"type\":\"PAYER\",\"payerName\":\"Second Payer\",\"payerRelationship\":\"Spouse\","
+                + "\"reason\":\"Spouse pays now\"}");
+        String blocked = JsonPath.read(mockMvc.perform(json(post("/servicing/corrections"), "admin",
+                        "{\"targetType\":\"ENDORSEMENT\",\"targetRef\":\"" + first + "\",\"reason\":\"Wrong payer recorded\"}"))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(), "$.ref");
+        mockMvc.perform(json(post("/servicing/corrections/" + blocked + "/decision"), "secadmin",
+                        "{\"approve\":true,\"note\":\"Checked\"}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.message").value(containsString("changed again after " + first)));
+
+        // An endorsement applied before the replaced values were recorded cannot be put back: refused, not relabelled.
+        jdbc.update("update pol_endorsement set restore_json = null where record_ref = ?", first);
+        mockMvc.perform(json(post("/servicing/corrections"), "admin", "{\"targetType\":\"ENDORSEMENT\",\"targetRef\":\""
+                        + first + "\",\"reason\":\"Payer was changed on the wrong policy\"}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.message").value(containsString("before the values it replaced were recorded")));
+    }
+
+    /** Lives: an added life is taken off cover again, a removed life is put back on cover. */
+    @Test
+    void aCorrectionTakesOffAnAddedLifeAndPutsBackARemovedOne() throws Exception {
+        String policy = activePolicy("Lebo Lives", "Family Funeral", "Bronze",
+                ",\"lives\":[{\"relationship\":\"Spouse\",\"fullName\":\"Neo Lives\",\"dateOfBirth\":\""
+                        + LocalDate.now().minusYears(33) + "\"}]");
+        String base = "/servicing/policies/" + policy;
+        String view = mockMvc.perform(get(base).with(signedIn("admin", "password"))).andReturn().getResponse()
+                .getContentAsString();
+        Integer spouse = ((List<Integer>) JsonPath.read(view, "$.lives[?(@.relationship == 'Spouse')].id")).get(0);
+        double premium = ((Number) JsonPath.read(view, "$.policy.premium")).doubleValue();
+
+        String add = endorse(base, "{\"type\":\"ADD_LIFE\",\"fullName\":\"Tumo Lives\",\"relationship\":\"Child\","
+                + "\"dateOfBirth\":\"" + LocalDate.now().minusYears(4) + "\",\"reason\":\"New child\"}");
+        decide(add, "underwriter");
+        correct(add).andExpect(jsonPath("$.effect").value(containsString("Tumo Lives taken off cover")));
+        mockMvc.perform(get(base).with(signedIn("admin", "password")))
+                .andExpect(jsonPath("$.lives[?(@.fullName == 'Tumo Lives')].status").value(hasItem("CEASED")))
+                .andExpect(jsonPath("$.policy.premium").value(premium));
+
+        String remove = endorse(base, "{\"type\":\"REMOVE_LIFE\",\"lifeId\":" + spouse + ",\"reason\":\"Moved out\"}");
+        mockMvc.perform(get(base).with(signedIn("admin", "password")))
+                .andExpect(jsonPath("$.lives[?(@.id == " + spouse + ")].status").value(hasItem("CEASED")));
+        correct(remove).andExpect(jsonPath("$.effect").value(containsString("Neo Lives back on cover")));
+        mockMvc.perform(get(base).with(signedIn("admin", "password")))
+                .andExpect(jsonPath("$.lives[?(@.id == " + spouse + ")].status").value(hasItem("ACTIVE")))
+                .andExpect(jsonPath("$.policy.premium").value(premium));
+    }
+
+    private String endorse(String base, String body) throws Exception {
+        return JsonPath.read(mockMvc.perform(json(post(base + "/endorsements"), "admin", body))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(), "$.ref");
+    }
+
+    private void decide(String endorsement, String who) throws Exception {
+        mockMvc.perform(json(post("/servicing/endorsements/" + endorsement + "/decision"), who,
+                        "{\"approve\":true,\"note\":\"Evidence seen\"}"))
+                .andExpect(jsonPath("$.status").value("APPLIED"));
+    }
+
+    /** Requested by one person, approved by another; returns the approval for its effect to be checked. */
+    private org.springframework.test.web.servlet.ResultActions correct(String endorsement) throws Exception {
+        String correction = JsonPath.read(mockMvc.perform(json(post("/servicing/corrections"), "admin",
+                        "{\"targetType\":\"ENDORSEMENT\",\"targetRef\":\"" + endorsement + "\",\"reason\":\"Made in error\"}"))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(), "$.ref");
+        return mockMvc.perform(json(post("/servicing/corrections/" + correction + "/decision"), "secadmin",
+                        "{\"approve\":true,\"note\":\"Confirmed with the customer\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("APPLIED"));
+    }
+
+    private String email(String customer) {
+        return jdbc.queryForObject("select email from ins_customer where record_ref = ?", String.class, customer);
+    }
+
     @Test
     void aRiskIncreaseIsDecidedWithinUnderwritingAuthorityAndAnEndedPolicyKeepsItsBeneficiaries() throws Exception {
         String policy = activePolicy("Mpho Increase", "Term Life", "Bronze", "");

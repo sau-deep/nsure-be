@@ -20,7 +20,7 @@ public class DeploymentController {
 
     public record PublicConfig(String insurerCode, String environment, String displayName, String legalName,
             String currency, String timezone, String locale, String supportEmail, String supportPhone,
-            String primaryColor, String logoUrl) {
+            String primaryColor, String logoUrl, String clockZone) {
     }
 
     public record SchemaState(long changesets, String lastChangeset, LocalDateTime lastAppliedAt) {
@@ -50,7 +50,10 @@ public class DeploymentController {
     public PublicConfig publicConfig() {
         return new PublicConfig(insurer.code(), insurer.environment(), insurer.displayName(), insurer.legalName(),
                 insurer.currency(), insurer.timezone(), insurer.locale(), insurer.supportEmail(),
-                insurer.supportPhone(), insurer.primaryColor(), insurer.logoUrl());
+                insurer.supportPhone(), insurer.primaryColor(), insurer.logoUrl(),
+                // The zone of the times the API sends without an offset (the server clock), so screens can show them
+                // in the insurer time zone.
+                java.time.ZoneId.systemDefault().getId());
     }
 
     @org.springframework.beans.factory.annotation.Autowired

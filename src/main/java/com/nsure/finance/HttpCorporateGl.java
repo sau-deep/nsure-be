@@ -1,5 +1,6 @@
 package com.nsure.finance;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.nsure.integration.live.ProviderHttp;
 import java.math.BigDecimal;
 import java.util.Map;
@@ -30,9 +31,14 @@ public class HttpCorporateGl implements CorporateGl {
 
     @Override
     public Ack send(ExportFile file, String simulate) {
+        // The test mode (ACCEPT, REJECT or TIMEOUT) travels with the batch; a contracted test ledger such as the
+        // embedded one honours it, and a production ledger ignores a field it does not know.
         var body = http.post(url + "/batches", token, Map.of("batchRef", file.batchRef(), "debitTotal",
                 file.debitTotal(), "creditTotal", file.creditTotal(), "lineCount", file.lineCount(), "currency",
-                file.currency()));
+                file.currency(), "simulate", simulate == null ? "ACCEPT" : simulate));
+        if ("NO_ANSWER".equals(body.path("status").asText(""))) {
+            return null; // the ledger posted it but its answer was lost: ask by batch id
+        }
         return ack(body.path("status").asText("POSTED"), body.path("glReference").asText(""), file.debitTotal(),
                 file.creditTotal(), body.path("reason").asText(""));
     }
@@ -40,8 +46,21 @@ public class HttpCorporateGl implements CorporateGl {
     @Override
     public Ack status(String batchRef) {
         var body = http.post(url + "/batches/status", token, Map.of("batchRef", batchRef));
-        return ack(body.path("status").asText("UNKNOWN"), body.path("glReference").asText(""), null, null,
-                body.path("reason").asText(""));
+        return ack(body.path("status").asText("UNKNOWN"), body.path("glReference").asText(""),
+                money(body, "debitTotal"), money(body, "creditTotal"), body.path("reason").asText(""));
+    }
+
+    /** The amount the GL reports, or null when it reports none (reconcile then asks for totals by hand). */
+    private static BigDecimal money(JsonNode body, String field) {
+        JsonNode node = body.path(field);
+        if (node.isMissingNode() || node.isNull()) {
+            return null;
+        }
+        if (node.isNumber()) {
+            return node.decimalValue();
+        }
+        String text = node.asText("").trim();
+        return text.isEmpty() ? null : new BigDecimal(text);
     }
 
     private static Ack ack(String status, String reference, BigDecimal debit, BigDecimal credit, String reason) {

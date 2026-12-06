@@ -93,6 +93,19 @@ class PartnerWorkspacesApiTest {
     }
 
     @Test
+    void anEmployersJoinerIsStagedAsAValidCensusJoin() throws Exception {
+        // The joiner was written as action ADD, which the census refuses: every joiner failed.
+        String ref = JsonPath.read(mockMvc.perform(json(post("/ops/portal/submissions"), "employer",
+                        "{\"type\":\"JOINER_LEAVER\",\"kind\":\"JOINER\",\"memberKey\":\"OH-JN1\",\"effectiveDate\":\""
+                                + java.time.LocalDate.now().withDayOfMonth(1) + "\",\"firstName\":\"Neo\",\"lastName\":\"Joiner\","
+                                + "\"dateOfBirth\":\"1990-04-04\",\"category\":\"STAFF\",\"salary\":\"180000\"}"))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(), "$.ref");
+        mockMvc.perform(json(post("/ops/portal-requests/" + ref + "/process"), "admin", "{}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.result").value(containsString("1 of 1 row(s) valid")));
+    }
+
+    @Test
     void aLenderSendsALoanOnlyWithConsentForCreditLifeAndStaffRegisterIt() throws Exception {
         String borrower = customer("Masa Borrower", "masa.b@example.com");
         String loan = "\"type\":\"NEW_LOAN\",\"lenderLoanId\":\"LET-77-01\",\"customerRef\":\"" + borrower

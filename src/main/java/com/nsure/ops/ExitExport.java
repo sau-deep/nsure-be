@@ -31,12 +31,16 @@ import org.springframework.web.bind.annotation.RestController;
 @RestController
 public class ExitExport {
 
-    /** Tables never exported: credentials and transient security state. */
+    /**
+     * Tables never exported: credentials, transient security state, and the stand-in secret box. Its data key
+     * (ops_data_key) decrypts every stored secret (ops_secret), so exporting the two together would hand out the
+     * installation's provider credentials in clear.
+     */
     static final Set<String> EXCLUDED = Set.of("app_user_password", "auth_session", "sec_one_time_code",
-            "one_time_code", "databasechangelog", "databasechangeloglock");
+            "one_time_code", "databasechangelog", "databasechangeloglock", "ops_data_key", "ops_secret");
     /** Columns never exported, in any table. */
     static final Set<String> SECRET_COLUMNS = Set.of("password", "password_hash", "token_hash", "code_hash",
-            "challenge_hash", "secret");
+            "challenge_hash", "secret", "secret_key", "cipher_text");
 
     private final JdbcTemplate jdbc;
     private final PlatformSecurityContext security;

@@ -566,3 +566,9 @@ databaseChangeLog:
   - include:
       file: changes/256-rating-factors.yaml
       relativeToChangelogFile: true
+  - include:
+      file: changes/257-privacy-request-evidence.yaml
+      relativeToChangelogFile: true
+  - include:
+      file: changes/258-endorsement-restore.yaml
+      relativeToChangelogFile: true

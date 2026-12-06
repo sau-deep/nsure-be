@@ -37,45 +37,80 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class CareCashRules {
 
-    /** One value's schema: min and max (inclusive) or the allowed words. */
-    record Def(String key, String label, Integer min, Integer max, Set<String> allowed) {
+    /**
+     * One value's schema: min and max (inclusive), or the allowed codes with the words a person reads for each. The
+     * codes stay here for the engine; screens show the label and the words.
+     */
+    record Def(String key, String label, Integer min, Integer max, Map<String, String> options) {
+
+        Set<String> allowed() {
+            return options == null ? null : options.keySet();
+        }
+    }
+
+    /** Allowed codes in order, each with its readable wording: code, words, code, words, … */
+    private static Map<String, String> words(String... pairs) {
+        Map<String, String> out = new LinkedHashMap<>();
+        for (int i = 0; i < pairs.length; i += 2) {
+            out.put(pairs[i], pairs[i + 1]);
+        }
+        return java.util.Collections.unmodifiableMap(out);
     }
 
     static final List<Def> DEFS = List.of(
-            new Def("qualifyingNights", "Nights that qualify an admission", 1, 14, null),
+            new Def("qualifyingNights", "Minimum nights for an admission to qualify", 1, 14, null),
             new Def("dayCasePercent", "Day case, % of the daily benefit", 0, 200, null),
             new Def("icuPercent", "ICU, % of the daily benefit (instead of the ward rate)", 100, 400, null),
-            new Def("icuMaxDays", "ICU days per event", 0, 60, null),
+            new Def("icuMaxDays", "ICU days paid per event", 0, 60, null),
             new Def("surgeryPercent", "Surgical benefit, % of the daily benefit, once per event", 0, 500, null),
-            new Def("longStay1Nights", "First long-stay uplift after nights", 1, 60, null),
-            new Def("longStay1Multiple", "First long-stay uplift, × daily benefit", 0, 20, null),
-            new Def("longStay2Nights", "Second long-stay uplift after nights", 1, 120, null),
-            new Def("longStay2Multiple", "Second long-stay uplift, × daily benefit", 0, 30, null),
-            new Def("longStayBasis", "Long-stay threshold counts", null, null, Set.of("NIGHTS", "PAID_DAYS")),
-            new Def("maternityMultiple", "Maternity, × daily benefit per live birth", 0, 20, null),
+            new Def("longStay1Nights", "First long-stay uplift starts after (nights)", 1, 60, null),
+            new Def("longStay1Multiple", "First long-stay uplift (times the daily benefit)", 0, 20, null),
+            new Def("longStay2Nights", "Second long-stay uplift starts after (nights)", 1, 120, null),
+            new Def("longStay2Multiple", "Second long-stay uplift (times the daily benefit)", 0, 30, null),
+            new Def("longStayBasis", "Long-stay thresholds count", null, null,
+                    words("NIGHTS", "Nights in hospital", "PAID_DAYS", "Paid days only")),
+            new Def("maternityMultiple", "Maternity benefit per live birth (times the daily benefit)", 0, 20, null),
             new Def("maternityMaxClaims", "Maternity claims per life", 0, 10, null),
-            new Def("maternityWaitMonths", "Maternity waiting period, months", 0, 36, null),
-            new Def("illnessWaitMonths", "Illness waiting period, months", 0, 24, null),
-            new Def("accidentWaitMonths", "Accident waiting period, months", 0, 24, null),
-            new Def("preExistingWaitMonths", "Pre-existing condition exclusion, months", 0, 60, null),
-            new Def("waiverAfterDays", "Premium waiver after consecutive admission days", 1, 60, null),
-            new Def("waiverMonths", "Premium waiver, months", 0, 12, null),
-            new Def("accidentalDeathAmount", "Accidental death benefit, BWP", 0, 1_000_000, null),
-            new Def("accidentalDeathMinDaily", "Accidental death from daily tiers of, BWP", 0, 100_000, null),
-            new Def("eventDayLimit", "Days per event", 1, 365, null),
-            new Def("yearDayLimit", "Days per life per policy year", 1, 366, null),
-            new Def("lifetimeDayLimit", "Days per life for life", 1, 5000, null),
-            new Def("policyDayLimit", "Days across all lives of a policy", 1, 20000, null),
-            new Def("readmissionDays", "A readmission within days shares the earlier event's limits", 0, 90, null),
+            new Def("maternityWaitMonths", "Maternity waiting period (months)", 0, 36, null),
+            new Def("illnessWaitMonths", "Illness waiting period (months)", 0, 24, null),
+            new Def("accidentWaitMonths", "Accident waiting period (months)", 0, 24, null),
+            new Def("preExistingWaitMonths", "Pre-existing condition exclusion (months)", 0, 60, null),
+            new Def("waiverAfterDays", "Premium waiver after this many days in hospital in a row", 1, 60, null),
+            new Def("waiverMonths", "Premium waiver (months)", 0, 12, null),
+            new Def("accidentalDeathAmount", "Accidental death benefit (BWP)", 0, 1_000_000, null),
+            new Def("accidentalDeathMinDaily", "Accidental death benefit applies from a daily benefit of (BWP)", 0,
+                    100_000, null),
+            new Def("eventDayLimit", "Days paid per event", 1, 365, null),
+            new Def("yearDayLimit", "Days paid per life in a policy year", 1, 366, null),
+            new Def("lifetimeDayLimit", "Days paid per life over its lifetime", 1, 5000, null),
+            new Def("policyDayLimit", "Days paid across all lives of a policy", 1, 20000, null),
+            new Def("readmissionDays", "Readmission window (days): a readmission within it shares the earlier"
+                    + " event's limits", 0, 90, null),
             new Def("entryAgeMin", "Youngest entry age", 0, 100, null),
             new Def("entryAgeMax", "Oldest entry age", 0, 100, null),
             new Def("terminationAge", "Cover for a life ends at age", 18, 120, null),
-            new Def("annualReset", "Year limits reset on", null, null, Set.of("COVER_ANNIVERSARY", "CALENDAR_YEAR")),
-            new Def("multipleBirths", "Multiple births", null, null, Set.of("PER_BIRTH", "PER_EVENT")),
-            new Def("accidentalDeathLimit", "Accidental death against day limits", null, null,
-                    Set.of("SEPARATE", "AGGREGATE")),
-            new Def("sharedLimitPriority", "Concurrent family admissions near a shared cap", null, null,
-                    Set.of("FIRST_RECORDED")));
+            new Def("annualReset", "Yearly day limits start again", null, null,
+                    words("COVER_ANNIVERSARY", "On the cover anniversary", "CALENDAR_YEAR", "On 1 January")),
+            new Def("multipleBirths", "Maternity benefit for twins or more", null, null,
+                    words("PER_BIRTH", "Paid for each baby", "PER_EVENT", "Paid once per delivery")),
+            new Def("accidentalDeathLimit", "Accidental death and the day limits", null, null,
+                    words("SEPARATE", "Paid on top of the day limits", "AGGREGATE", "Counts against the day limits")),
+            new Def("sharedLimitPriority", "Family admissions at the same time near a shared limit", null, null,
+                    words("FIRST_RECORDED", "The admission recorded first is paid first")));
+
+    /** One rule as a screen shows it: its label, the allowed range or choices in words, never a code as text. */
+    public record FieldView(String key, String label, Integer min, Integer max, List<Option> options) {
+    }
+
+    public record Option(String value, String label) {
+    }
+
+    /** The rule fields for screens: what each value means and what it may be. */
+    public List<FieldView> fields() {
+        user("READ_CLAIM");
+        return DEFS.stream().map(d -> new FieldView(d.key(), d.label(), d.min(), d.max(), d.options() == null ? null
+                : d.options().entrySet().stream().map(e -> new Option(e.getKey(), e.getValue())).toList())).toList();
+    }
 
     /** A rule set version: effective from, the values, approval. */
     @Entity(name = "CareCashRuleSet")
@@ -200,7 +235,7 @@ public class CareCashRules {
                 errors.add("'" + f.getKey() + "' is not a Care Cash rule.");
             } else if (def.allowed() != null) {
                 if (!def.allowed().contains(f.getValue().asText())) {
-                    errors.add(def.label() + " must be one of " + String.join(", ", def.allowed()) + ".");
+                    errors.add(def.label() + " must be one of: " + String.join("; ", def.options().values()) + ".");
                 } else {
                     values.put(def.key(), f.getValue().asText());
                 }

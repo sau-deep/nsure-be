@@ -5,7 +5,6 @@ import static com.nsure.portfolio.PdfReport.money;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
-import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
@@ -54,7 +53,7 @@ final class PolicySchedulePdf {
         int graceDays = terms == null ? 0 : terms.getGracePeriodDays();
 
         PdfReport pdf = new PdfReport("Policy schedule " + p.id(), "Policy schedule",
-                p.id() + " · " + p.product() + " · issued " + LocalDateTime.now().format(STAMP) + " by " + issuedBy);
+                p.id() + " · " + p.product() + " · issued " + com.nsure.common.BusinessTime.nowLocal().format(STAMP) + " by " + issuedBy);
 
         pdf.keyFacts(new String[][] {
                 {"Policy number", p.id()},

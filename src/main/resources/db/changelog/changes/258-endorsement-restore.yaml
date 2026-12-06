@@ -1,0 +1,18 @@
+databaseChangeLog:
+  # NS-IL03-006 (endorsement corrections): an endorsement records what it replaced when it is applied (old payer,
+  # owner, frequency, contact details or plan, and the life, rider or beneficiary rows it created or ended), so an
+  # approved correction puts every endorsement type back, not only the sum assured. A rider a correction takes off
+  # keeps its row, with the date and reason it ended.
+  - changeSet:
+      id: 258-endorsement-restore
+      author: nsure
+      changes:
+        - addColumn:
+            tableName: pol_endorsement
+            columns:
+              - column: {name: restore_json, type: varchar(4000)}
+        - addColumn:
+            tableName: pol_rider
+            columns:
+              - column: {name: ended_on, type: date}
+              - column: {name: end_reason, type: varchar(300)}

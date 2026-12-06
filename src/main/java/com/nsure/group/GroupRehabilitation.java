@@ -50,7 +50,7 @@ public class GroupRehabilitation {
     public Map<String, Object> add(String claimRef, JsonNode body) {
         AppUser user = security.authenticatedUser();
         user.validateHasPermissionTo("ASSESS_CLAIM");
-        List<Map<String, Object>> claim = jdbc.queryForList("select benefit_type, status from grp_claim where"
+        List<Map<String, Object>> claim = jdbc.queryForList("select benefit_type, claim_status from grp_claim where"
                 + " record_ref = ?", claimRef);
         if (claim.isEmpty()) {
             throw new NotFoundException("Claim " + claimRef + " not found");

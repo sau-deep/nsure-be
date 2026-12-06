@@ -1,0 +1,13 @@
+databaseChangeLog:
+  # NS-SH11-005 (privacy requests): a fulfilled erasure or correction names the change that carried it out (a contact
+  # change, endorsement or other record reference), and an erasure says what was removed and what was kept by law.
+  # The privacy case is the record of the decision; the data itself changes through the usual controlled screens.
+  - changeSet:
+      id: 257-privacy-request-evidence
+      author: nsure
+      changes:
+        - addColumn:
+            tableName: cmp_privacy_request
+            columns:
+              - column: {name: action_ref, type: varchar(60)}
+              - column: {name: retained_note, type: varchar(1000)}

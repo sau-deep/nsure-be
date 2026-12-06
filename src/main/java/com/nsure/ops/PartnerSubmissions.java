@@ -167,7 +167,8 @@ public class PartnerSubmissions {
         String key = required(p, "memberKey", "Give the member's staff number (member key).");
         String effective = required(p, "effectiveDate", "Give the date it takes effect.");
         date(effective);
-        String action = "JOINER".equals(kind) ? "ADD" : "LEAVE";
+        // The census actions are JOIN, LEAVE, SALARY and CATEGORY.
+        String action = "JOINER".equals(kind) ? "JOIN" : "LEAVE";
         if ("LEAVER".equals(kind)) {
             Integer member = jdbc.queryForObject("select count(*) from grp_member m join ins_scheme s on s.id ="
                     + " m.scheme_id where s.record_ref = ? and m.member_key = ?", Integer.class, scheme, key);
@@ -348,7 +349,7 @@ public class PartnerSubmissions {
                         .forEach(row -> errors.append(errors.length() == 0 ? "" : "; ").append("line ")
                                 .append(row.lineNo()).append(" (").append(row.memberKey()).append("): ")
                                 .append(row.error()));
-                result = "Census batch " + batch.ref() + " staged: " + batch.validRows() + " of " + batch.totalRows()
+                result ="Census batch " + batch.ref() + " staged: " + batch.validRows() + " of " + batch.totalRows()
                         + " row(s) valid" + (batch.invalidRows() > 0 ? "; refused rows: " + errors : "")
                         + ". Staff commit it in Group schemes.";
             }

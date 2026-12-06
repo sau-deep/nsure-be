@@ -41,6 +41,8 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class ComplianceService {
 
+    /** Request types whose fulfilment changes the customer's data, so the change that did it is named. */
+    static final Set<String> EVIDENCED_TYPES = Set.of("ERASURE", "CORRECTION");
     static final Set<String> PRIVACY_TYPES = Set.of("ACCESS", "PORTABILITY", "CORRECTION", "ERASURE", "RESTRICTION",
             "OBJECTION");
     static final Set<String> CHANNELS = Set.of("PORTAL", "EMAIL", "PHONE", "WALK_IN", "LETTER");
@@ -214,10 +216,28 @@ public class ComplianceService {
         if (reason.length() < 10) {
             throw new IllegalArgumentException("Give the reason and legal basis for the decision (at least 10 characters).");
         }
+        // An erasure or correction is carried out through the usual controlled changes (a contact change, an
+        // endorsement, a data clean-up), not by this case. Fulfilling one names that change, and an erasure also says
+        // what was removed and what the law requires the insurer to keep, so the decision can be checked.
+        String type = String.valueOf(col(row, "request_type"));
+        String actionRef = text(body, "actionRef");
+        String retained = text(body, "retained");
+        boolean changesData = EVIDENCED_TYPES.contains(type) && !"REFUSED".equals(outcome);
+        if (changesData && (actionRef == null || actionRef.isBlank())) {
+            throw new InvalidFieldException("actionRef", "Name the change that carried out this " + type.toLowerCase(Locale.ROOT)
+                    + " (e.g. the contact change or endorsement reference) before marking it " + outcome.toLowerCase(Locale.ROOT)
+                    .replace('_', ' ') + ".");
+        }
+        if (changesData && "ERASURE".equals(type) && (retained == null || retained.trim().length() < 10)) {
+            throw new InvalidFieldException("retained", "Say what was removed and what is kept by law (at least 10"
+                    + " characters), e.g. marketing consent removed; policy and claim records kept for the retention period.");
+        }
         jdbc.update("update cmp_privacy_request set status = 'CLOSED', outcome = ?, decision_reason = ?, decided_by = ?,"
-                + " decided_at = ? where record_ref = ?", outcome, clip(reason, 1000), user.getUsername(),
-                LocalDateTime.now(), ref);
-        audit.record(user.getUsername(), "Privacy request decided", "PrivacyRequest", ref, outcome + ": " + reason);
+                + " decided_at = ?, action_ref = ?, retained_note = ? where record_ref = ?", outcome, clip(reason, 1000),
+                user.getUsername(), LocalDateTime.now(), changesData ? clip(actionRef.trim(), 60) : null,
+                changesData && retained != null ? clip(retained.trim(), 1000) : null, ref);
+        audit.record(user.getUsername(), "Privacy request decided", "PrivacyRequest", ref, outcome + ": " + reason
+                + (changesData ? " [carried out by " + actionRef.trim() + "]" : ""));
         return privacyView(privacy(ref));
     }
 
@@ -368,6 +388,8 @@ public class ComplianceService {
         v.put("outcome", col(r, "outcome"));
         v.put("decisionReason", col(r, "decision_reason"));
         v.put("decidedBy", col(r, "decided_by"));
+        v.put("actionRef", col(r, "action_ref"));
+        v.put("retained", col(r, "retained_note"));
         v.put("createdBy", col(r, "created_by"));
         return v;
     }

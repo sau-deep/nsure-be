@@ -25,6 +25,8 @@ import org.springframework.web.bind.annotation.RestController;
 public class EmbeddedProviders {
 
     private final Map<String, Charge> charges = new ConcurrentHashMap<>();
+    /** What this ledger accepted under a batch id, including the debit and credit it posted. */
+    private final Map<String, Map<String, Object>> ledgerBatches = new ConcurrentHashMap<>();
 
     @PostMapping("/payments/charges")
     public Map<String, Object> charge(@RequestBody JsonNode body) {
@@ -75,17 +77,38 @@ public class EmbeddedProviders {
 
     @PostMapping("/gl/batches")
     public Map<String, Object> ledger(@RequestBody JsonNode body) {
+        String ref = body.path("batchRef").asText("batch");
+        boolean known = ledgerBatches.containsKey(ref);
+        Map<String, Object> held = ledgerBatches.computeIfAbsent(ref, key -> posted(key, body));
+        // A test delivery may ask for a lost answer (posted, but nothing comes back); a batch already held is
+        // answered with what the ledger holds.
+        return !known && "POSTED".equals(held.get("status"))
+                && "TIMEOUT".equalsIgnoreCase(body.path("simulate").asText(""))
+                ? Map.of("status", "NO_ANSWER") : held;
+    }
+
+    @PostMapping("/gl/batches/status")
+    public Map<String, Object> ledgerStatus(@RequestBody JsonNode body) {
+        Map<String, Object> held = ledgerBatches.get(body.path("batchRef").asText(""));
+        if (held == null) {
+            return Map.of("status", "UNKNOWN", "glReference", "", "reason", "The GL has no such batch");
+        }
+        return held;
+    }
+
+    /** A balanced batch is posted once and its totals are reported back; an unbalanced batch is rejected. */
+    private static Map<String, Object> posted(String ref, JsonNode body) {
         BigDecimal debit = body.path("debitTotal").decimalValue();
         BigDecimal credit = body.path("creditTotal").decimalValue();
         if (debit.compareTo(credit) != 0) {
             return Map.of("status", "REJECTED", "glReference", "", "reason", "The batch does not balance");
         }
-        return Map.of("status", "POSTED", "glReference", "GL-" + body.path("batchRef").asText("batch"), "reason", "");
-    }
-
-    @PostMapping("/gl/batches/status")
-    public Map<String, Object> ledgerStatus(@RequestBody JsonNode body) {
-        return Map.of("status", "POSTED", "glReference", "GL-" + body.path("batchRef").asText("batch"), "reason", "");
+        if ("REJECT".equalsIgnoreCase(body.path("simulate").asText(""))) {
+            return Map.of("status", "REJECTED", "glReference", "", "reason",
+                    "Rejected by the test ledger: cost centre not open in the GL");
+        }
+        return Map.of("status", "POSTED", "glReference", "GL-" + ref, "debitTotal", debit, "creditTotal", credit,
+                "reason", "");
     }
 
     @PostMapping("/reinsurer")

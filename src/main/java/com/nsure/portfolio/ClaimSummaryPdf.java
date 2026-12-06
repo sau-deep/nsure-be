@@ -52,7 +52,7 @@ final class ClaimSummaryPdf {
         String title = interim ? "Interim claim summary" : "Claim summary";
 
         PdfReport pdf = new PdfReport(title + " " + c.getRef(), title,
-                c.getRef() + " · " + c.getProduct() + " · issued " + LocalDateTime.now().format(STAMP) + " by " + issuedBy);
+                c.getRef() + " · " + c.getProduct() + " · issued " + com.nsure.common.BusinessTime.nowLocal().format(STAMP) + " by " + issuedBy);
 
         pdf.keyFacts(new String[][] {
                 {"Claim number", c.getRef()},
@@ -123,7 +123,7 @@ final class ClaimSummaryPdf {
             pdf.row("Amount paid", c.getPayoutAmount() == null ? null : money(c.getPayoutAmount())
                     + (c.getPayoutAmount() != null && c.getPayoutAmount().compareTo(c.getAmount()) != 0
                             ? " (claimed " + money(c.getAmount()) + ")" : ""));
-            pdf.row("Paid on", c.getPaidAt() == null ? null : c.getPaidAt().format(WHEN));
+            pdf.row("Paid on", c.getPaidAt() == null ? null : com.nsure.common.BusinessTime.toLocal(c.getPaidAt()).format(WHEN));
             pdf.row("Paid to", blank(c.getPayeeName()) ? null : c.getPayeeName()
                     + (blank(c.getPayeeRelationship()) ? "" : " (" + c.getPayeeRelationship() + ")"));
             pdf.row("Paid by", blank(c.getPayeePayoutMethod()) ? null : c.getPayeePayoutMethod()
@@ -195,13 +195,13 @@ final class ClaimSummaryPdf {
     }
 
     private static String on(LocalDateTime when) {
-        return when == null ? "" : " on " + when.format(WHEN);
+        return when == null ? "" : " on " + com.nsure.common.BusinessTime.toLocal(when).format(WHEN);
     }
 
     private static String when(String isoDateTime) {
         try {
-            return LocalDateTime.parse(isoDateTime.length() > 19 ? isoDateTime.substring(0, 19) : isoDateTime)
-                    .format(WHEN);
+            return com.nsure.common.BusinessTime.toLocal(LocalDateTime.parse(isoDateTime.length() > 19
+                    ? isoDateTime.substring(0, 19) : isoDateTime)).format(WHEN);
         } catch (RuntimeException e) {
             return isoDateTime.replace('T', ' ');
         }

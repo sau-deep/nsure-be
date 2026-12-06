@@ -769,6 +769,25 @@ public class ServicingService {
 
     /** Makes the change, records it on the policy's history and publishes PolicyChanged. */
     private void apply(InsurancePolicy policy, Endorsement e, JsonNode changes, String actor) {
+        // NS-IL03-006: what this change replaces, kept so an approved correction can put it back (see undo).
+        com.fasterxml.jackson.databind.node.ObjectNode restore = mapper.createObjectNode();
+        switch (e.type) {
+            case PAYER -> restore.put("payerName", policy.getPayerName())
+                    .put("payerRelationship", policy.getPayerRelationship());
+            case CONTACT -> {
+                CustomerAccount holder = customer(policy.getCustomerRef());
+                restore.put("holderRef", holder.getRef()).put("email", holder.getEmail()).put("phone", holder.getPhone());
+            }
+            case OWNERSHIP -> restore.put("customerRef", policy.getCustomerRef())
+                    .put("customerName", policy.getCustomerName());
+            case SUM_ASSURED -> restore.put("tier", policy.getTier());
+            case FREQUENCY -> restore.put("frequency", policy.getPremiumFrequency());
+            case BENEFICIARY -> currentBeneficiaries(policy).stream()
+                    .filter(com.nsure.portfolio.PolicyBeneficiary::isPrimary).findFirst()
+                    .ifPresent(b -> restore.put("primaryBeneficiaryId", b.getId()));
+            default -> {
+            }
+        }
         switch (e.type) {
             case PAYER -> policy.setPayer(changes.path("payerName").asText(), changes.path("payerRelationship").asText());
             case CONTACT -> {
@@ -794,31 +813,39 @@ public class ServicingService {
             }
             case FREQUENCY -> policy.setPremiumFrequency(changes.path("frequency").asText());
             case ADD_LIFE -> {
-                addLife(policy, changes, null, e.effectiveDate, actor);
+                restore.put("addedLifeId", addLife(policy, changes, null, e.effectiveDate, actor).getId());
                 policy.setPremium(e.newPremium);
             }
             case RIDER -> {
                 policy.setPremium(e.newPremium);
                 BigDecimal cover = changes.hasNonNull("coverAmount")
                         ? new BigDecimal(changes.get("coverAmount").asText()) : null;
-                em.persist(new PolicyRider(policy.getRef(), changes.path("riderCode").asText(),
-                        new BigDecimal(changes.path("monthlyPremium").asText()), cover, e.effectiveDate, e.ref));
+                PolicyRider rider = new PolicyRider(policy.getRef(), changes.path("riderCode").asText(),
+                        new BigDecimal(changes.path("monthlyPremium").asText()), cover, e.effectiveDate, e.ref);
+                em.persist(rider);
+                em.flush();
+                restore.put("riderId", rider.getId());
             }
-            case BENEFICIARY -> workflow.addBeneficiary(policy.getRef(), new PolicyWorkflow.BeneficiaryInput(
-                    changes.path("fullName").asText(), changes.path("relationship").asText(), null, null, null, null,
-                    changes.path("primary").asBoolean(false),
-                    changes.hasNonNull("partyRef") ? changes.get("partyRef").asText() : null), actor);
+            case BENEFICIARY -> restore.put("beneficiaryId", workflow.addBeneficiary(policy.getRef(),
+                    new PolicyWorkflow.BeneficiaryInput(changes.path("fullName").asText(),
+                            changes.path("relationship").asText(), null, null, null, null,
+                            changes.path("primary").asBoolean(false),
+                            changes.hasNonNull("partyRef") ? changes.get("partyRef").asText() : null), actor).getId());
             case REMOVE_LIFE -> {
-                ceaseLife(policy, life(policy, changes.path("lifeId").asLong()), e.effectiveDate, e.reason, actor);
+                PolicyLifeCover removed = life(policy, changes.path("lifeId").asLong());
+                restore.put("removedLifeId", removed.getId());
+                ceaseLife(policy, removed, e.effectiveDate, e.reason, actor);
                 policy.setPremium(e.newPremium);
             }
             default -> {
                 PolicyLifeCover old = life(policy, changes.path("lifeId").asLong());
-                addLife(policy, changes, old, e.effectiveDate, actor);
+                restore.put("removedLifeId", old.getId());
+                restore.put("addedLifeId", addLife(policy, changes, old, e.effectiveDate, actor).getId());
                 ceaseLife(policy, old, e.effectiveDate, "Replaced: " + e.reason, actor);
                 policy.setPremium(e.newPremium);
             }
         }
+        e.restoreJson = restore.toString();
         e.appliedAt = LocalDateTime.now();
         billAdjustment(policy, e, actor);
         history.record(WorkflowHistory.POLICY, policy.getRef(), policy.getCustomerName(), "Endorsed",
@@ -913,8 +940,151 @@ public class ServicingService {
                 effective);
     }
 
-    private void addLife(InsurancePolicy policy, JsonNode changes, PolicyLifeCover replacing, LocalDate effective,
-            String actor) {
+    /**
+     * NS-IL03-006: puts back what an applied endorsement changed, from the values it recorded when applied: the payer,
+     * owner, payment frequency, contact details or plan, and the life, rider or beneficiary it added or ended. It
+     * first checks that nothing has changed the same thing since, so a later change is never silently undone. The sum
+     * assured, premium and billing are restored by the correction itself. Returns what was put back, in words.
+     */
+    String undo(InsurancePolicy policy, Endorsement e, String correctionRef, String actor) {
+        if (e.restoreJson == null) {
+            if (SUM_ASSURED.equals(e.type)) {
+                return ""; // recorded before restore data: its sum assured and premium are still put back
+            }
+            throw new ConflictException(e.ref + " was applied before the values it replaced were recorded, so a"
+                    + " correction cannot put them back. Make a new endorsement on " + e.policyRef
+                    + " to change it back.");
+        }
+        JsonNode was = read(e.restoreJson);
+        JsonNode made = read(e.changesJson);
+        String reason = clip("Correction " + correctionRef + " of " + e.ref + ": " + e.reason, 300);
+        switch (e.type) {
+            case PAYER -> {
+                unchanged(e, java.util.Objects.equals(policy.getPayerName(), made.path("payerName").asText())
+                        && java.util.Objects.equals(policy.getPayerRelationship(),
+                                made.path("payerRelationship").asText()), "the payer");
+                String name = optional(was, "payerName");
+                policy.setPayer(name, optional(was, "payerRelationship"));
+                return "Payer restored: " + (name == null ? "the policyholder"
+                        : name + " (" + optional(was, "payerRelationship") + ")") + ".";
+            }
+            case CONTACT -> {
+                CustomerAccount holder = customer(was.path("holderRef").asText());
+                unchanged(e, (!made.hasNonNull("email") || made.get("email").asText().equals(holder.getEmail()))
+                        && (!made.hasNonNull("phone") || made.get("phone").asText().equals(holder.getPhone())),
+                        "the contact details");
+                if (made.hasNonNull("email")) {
+                    holder.setEmail(optional(was, "email"));
+                }
+                if (made.hasNonNull("phone")) {
+                    holder.setPhone(optional(was, "phone"));
+                }
+                return "Contact details restored: " + holder.getEmail() + " · " + holder.getPhone() + ".";
+            }
+            case OWNERSHIP -> {
+                unchanged(e, made.path("newCustomerRef").asText().equals(policy.getCustomerRef()), "the owner");
+                CustomerAccount owner = customer(was.path("customerRef").asText());
+                policy.setCustomerRef(owner.getRef());
+                policy.setCustomerName(owner.getName());
+                return "Owner restored: " + owner.getName() + " (" + owner.getRef() + ").";
+            }
+            case SUM_ASSURED -> {
+                if (!made.hasNonNull("tier")) {
+                    return "";
+                }
+                unchanged(e, made.get("tier").asText().equals(policy.getTier()), "the plan");
+                policy.setTier(optional(was, "tier"));
+                return "Plan restored: " + (policy.getTier() == null ? "none" : policy.getTier()) + ".";
+            }
+            case FREQUENCY -> {
+                unchanged(e, made.path("frequency").asText().equals(policy.getPremiumFrequency()),
+                        "the payment frequency");
+                policy.setPremiumFrequency(was.path("frequency").asText());
+                return "Premium paid " + label(policy.getPremiumFrequency()) + " again.";
+            }
+            case ADD_LIFE -> {
+                PolicyLifeCover added = anyLife(policy, was.path("addedLifeId").asLong());
+                unchanged(e, added.isActiveLife(), "the life it added");
+                ceaseLife(policy, added, e.effectiveDate, reason, actor);
+                return added.getFullName() + " taken off cover from " + e.effectiveDate + ".";
+            }
+            case REMOVE_LIFE -> {
+                PolicyLifeCover removed = anyLife(policy, was.path("removedLifeId").asLong());
+                unchanged(e, !removed.isActiveLife(), "the life it removed");
+                reinstateLife(policy, removed, correctionRef, actor);
+                return removed.getFullName() + " back on cover.";
+            }
+            case RIDER -> {
+                PolicyRider rider = em.find(PolicyRider.class, was.path("riderId").asLong());
+                unchanged(e, rider != null && !rider.isEnded(), "the rider it added");
+                rider.end(e.effectiveDate, reason);
+                return "Rider " + rider.getRiderCode() + " taken off the policy.";
+            }
+            case BENEFICIARY -> {
+                Long id = was.path("beneficiaryId").asLong();
+                com.nsure.portfolio.PolicyBeneficiary added = currentBeneficiaries(policy).stream()
+                        .filter(b -> b.getId().equals(id)).findFirst().orElse(null);
+                unchanged(e, added != null, "the beneficiary it added");
+                workflow.removeBeneficiary(policy.getRef(), id, actor);
+                if (was.hasNonNull("primaryBeneficiaryId")) {
+                    Long primary = was.get("primaryBeneficiaryId").asLong();
+                    currentBeneficiaries(policy).forEach(b -> b.setPrimary(b.getId().equals(primary)));
+                }
+                return added.getFullName() + " removed as a beneficiary"
+                        + (was.hasNonNull("primaryBeneficiaryId") ? "; the earlier primary beneficiary restored" : "")
+                        + ".";
+            }
+            default -> {
+                PolicyLifeCover added = anyLife(policy, was.path("addedLifeId").asLong());
+                PolicyLifeCover removed = anyLife(policy, was.path("removedLifeId").asLong());
+                unchanged(e, added.isActiveLife() && !removed.isActiveLife(), "the lives it replaced");
+                ceaseLife(policy, added, e.effectiveDate, reason, actor);
+                reinstateLife(policy, removed, correctionRef, actor);
+                return added.getFullName() + " taken off cover; " + removed.getFullName() + " back on cover.";
+            }
+        }
+    }
+
+    /** A correction only undoes the latest state of what the endorsement changed. */
+    private static void unchanged(Endorsement e, boolean stillAsLeft, String what) {
+        if (!stillAsLeft) {
+            throw new ConflictException(e.policyRef + ": " + what + " changed again after " + e.ref
+                    + ". Correct the later change first.");
+        }
+    }
+
+    /** Any life of the policy, active or ceased (a correction may put a ceased one back). */
+    private PolicyLifeCover anyLife(InsurancePolicy policy, long id) {
+        return lives(policy).stream().filter(l -> l.getId().equals(id)).findFirst()
+                .orElseThrow(() -> new NotFoundException("That life is not on " + policy.getRef() + "."));
+    }
+
+    private void reinstateLife(InsurancePolicy policy, PolicyLifeCover life, String correctionRef, String actor) {
+        life.reinstate();
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("policyRef", policy.getRef());
+        data.put("lifeId", life.getId());
+        data.put("fullName", life.getFullName());
+        data.put("reinstatedBy", correctionRef);
+        outbox.publish(Events.INSURED_LIFE_ADDED, policy.getRef(), data, actor);
+    }
+
+    private List<com.nsure.portfolio.PolicyBeneficiary> currentBeneficiaries(InsurancePolicy policy) {
+        return em.createQuery("select b from PolicyBeneficiary b where b.policy = :policy and b.removedFrom is null"
+                + " order by b.displayOrder, b.id", com.nsure.portfolio.PolicyBeneficiary.class)
+                .setParameter("policy", policy).getResultList();
+    }
+
+    private JsonNode read(String json) {
+        try {
+            return mapper.readTree(json == null ? "{}" : json);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException ex) {
+            throw new IllegalStateException("Unreadable endorsement record", ex);
+        }
+    }
+
+    private PolicyLifeCover addLife(InsurancePolicy policy, JsonNode changes, PolicyLifeCover replacing,
+            LocalDate effective, String actor) {
         RateTableService.PricedLife line = priceNewLife(policy, changes, replacing, effective);
         requireDependantRules(policy, line, effective);
         // NS-IL04-001: the person is known by their party (named, or found by identity number). Only a life with no
@@ -964,6 +1134,7 @@ public class ServicingService {
             data.put("continuityOf", person);
         }
         outbox.publish(Events.INSURED_LIFE_ADDED, policy.getRef(), data, actor);
+        return life;
     }
 
     private void ceaseLife(InsurancePolicy policy, PolicyLifeCover life, LocalDate on, String reason, String actor) {

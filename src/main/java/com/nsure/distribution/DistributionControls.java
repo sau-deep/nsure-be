@@ -117,25 +117,33 @@ public class DistributionControls {
     }
 
     /**
-     * Puts every approved statement with a positive net, of an intermediary whose payments are not held, into one
-     * batch with a control total and a bank file. Nothing is paid until someone else releases it.
+     * Puts every approved statement with a positive net, of an intermediary whose payments are not held and whose
+     * active agreement names a bank account, into one batch with a control total and a bank file. A statement with no
+     * bank account to pay into waits for a later batch. Nothing is paid until someone else releases it.
      */
     @Transactional
     public DistributionViews.PaymentBatchView prepareBatch() {
         AppUser user = user("PAY_COMMISSION");
         List<CommissionStatement> ready = new ArrayList<>();
+        List<String> noBank = new ArrayList<>();
         for (CommissionStatement s : em.createQuery("select s from CommissionStatement s join fetch s.intermediary"
                 + " where s.status = :approved and s.batchRef is null and s.netAmount > 0 order by s.id",
                 CommissionStatement.class).setParameter("approved", CommissionStatement.APPROVED).getResultList()) {
             try {
                 distribution.requirePaymentAllowed(s.getIntermediary());
+                if (bankAccount(s.getIntermediary()) == null) {
+                    noBank.add(s.getRef() + " (" + s.getIntermediary().getName() + ")");
+                    continue;
+                }
                 ready.add(s);
             } catch (IllegalArgumentException held) {
                 // Held statements wait for the next batch once the hold is lifted.
             }
         }
         if (ready.isEmpty()) {
-            throw new IllegalArgumentException("No approved statement is waiting for payment.");
+            throw new IllegalArgumentException(noBank.isEmpty() ? "No approved statement is waiting for payment."
+                    : "No approved statement can be paid yet. Waiting for a bank account on an active agreement: "
+                            + String.join(", ", noBank) + ".");
         }
         BigDecimal total = ready.stream().map(CommissionStatement::getNetAmount).reduce(BigDecimal.ZERO, BigDecimal::add);
         CommissionPaymentBatch batch = new CommissionPaymentBatch(ready.size(), total,
@@ -161,7 +169,15 @@ public class DistributionControls {
         if (user.getUsername().equalsIgnoreCase(batch.getPreparedBy())) {
             throw new NoAuthorizationException("You prepared batch " + ref + "; someone else must release it.");
         }
-        for (CommissionStatement s : statements(batch)) {
+        List<CommissionStatement> statements = statements(batch);
+        for (CommissionStatement s : statements) {
+            if (bankAccount(s.getIntermediary()) == null) {
+                // The agreement changed after the batch was prepared: nothing in the batch is paid.
+                throw new IllegalArgumentException(s.getIntermediary().getName() + " (" + s.getRef() + ") has no bank"
+                        + " account on an active agreement; record one before releasing batch " + ref + ".");
+            }
+        }
+        for (CommissionStatement s : statements) {
             distribution.payStatement(s, user.getUsername());
         }
         batch.released(user.getUsername());
@@ -169,6 +185,12 @@ public class DistributionControls {
             batch.settled();
         }
         return view(batch);
+    }
+
+    /** The account commission is paid into: the bank account on the intermediary's active agreement, or null. */
+    private String bankAccount(Intermediary intermediary) {
+        return CommissionEventHandler.activeAgreement(em, intermediary, com.nsure.common.BusinessTime.today())
+                .map(Agreement::getBankAccount).filter(a -> a != null && !a.isBlank()).orElse(null);
     }
 
     // ── agreements ───────────────────────────────────────────────────────────────────────────────

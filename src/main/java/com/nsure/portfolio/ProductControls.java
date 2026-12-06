@@ -219,10 +219,24 @@ public class ProductControls {
     }
 
     /** {product, componentType DISCOUNT|FEE|TAX, name, basis PERCENT|FIXED, value, channel?, effectiveFrom?} */
+    /**
+     * The product's name, checked against the catalogue. Price components, claim limits, commission bands and
+     * persistency rules are looked up by this name, so one saved under a product code or a typo would never apply.
+     */
+    public static String requireProduct(JdbcTemplate jdbc, String product) {
+        String name = product == null ? "" : product.trim();
+        Integer known = jdbc.queryForObject("select count(*) from ins_product where name = ?", Integer.class, name);
+        if (known == null || known == 0) {
+            throw new InvalidFieldException("product", name + " is not a product. Use the product's name, e.g. Term"
+                    + " Life.");
+        }
+        return name;
+    }
+
     @Transactional
     public Map<String, Object> savePriceComponent(JsonNode body) {
         AppUser user = user("UPDATE_PRODUCT");
-        String product = required(body, "product");
+        String product = requireProduct(jdbc, required(body, "product"));
         String type = required(body, "componentType").toUpperCase(Locale.ROOT);
         String basis = required(body, "basis").toUpperCase(Locale.ROOT);
         if (!COMPONENT_TYPES.contains(type) || !BASES.contains(basis)) {
@@ -306,7 +320,7 @@ public class ProductControls {
     @Transactional
     public Map<String, Object> saveClaimLimit(JsonNode body) {
         AppUser user = user("UPDATE_PRODUCT");
-        String product = required(body, "product");
+        String product = requireProduct(jdbc, required(body, "product"));
         String type = required(body, "claimType");
         BigDecimal max = text(body, "maxPerEvent") == null ? null : new BigDecimal(text(body, "maxPerEvent"));
         BigDecimal mult = text(body, "accidentMultiplier") == null ? null : new BigDecimal(text(body, "accidentMultiplier"));

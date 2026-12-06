@@ -142,14 +142,16 @@ public class IntegrationExtras {
     @Transactional(readOnly = true)
     public List<Map<String, Object>> webhookReceipts() {
         security.authenticatedUser().validateHasPermissionTo("READ_INTEGRATION");
-        return jdbc.queryForList("select * from int_mock_webhook_receipt order by id desc limit 200");
+        return jdbc.queryForList("select * from int_mock_webhook_receipt order by id desc limit 200").stream()
+                .map(com.nsure.portfolio.ProductControlsSupport::camel).toList();
     }
 
     /** What the mock messaging provider has "delivered" (one-time codes, messages), newest first. */
     @Transactional(readOnly = true)
     public List<Map<String, Object>> mockMessages() {
         security.authenticatedUser().validateHasPermissionTo("READ_INTEGRATION");
-        return jdbc.queryForList("select * from int_mock_message order by id desc limit 200");
+        return jdbc.queryForList("select * from int_mock_message order by id desc limit 200").stream()
+                .map(com.nsure.portfolio.ProductControlsSupport::camel).toList();
     }
 
     // ── mapping versions (NS-SH12-006) ───────────────────────────────────────────────────────────

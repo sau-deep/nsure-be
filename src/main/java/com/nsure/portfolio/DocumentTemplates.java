@@ -123,6 +123,11 @@ public class DocumentTemplates {
         List<Map<String, Object>> versions = jdbc.queryForList("select kind, version_no from doc_template where code = ?"
                 + " order by version_no desc", code);
         String kind = upper(text(body, "kind"));
+        // "New template" must not add a version to an existing template by reusing its code.
+        if (body.path("newTemplate").asBoolean(false) && !versions.isEmpty()) {
+            throw new ConflictException("A template with code " + code + " already exists: choose another code, or use"
+                    + " New version on " + code + ".");
+        }
         if (!versions.isEmpty()) {
             String existing = String.valueOf(camel(versions.get(0)).get("kind"));
             if (kind != null && !kind.equals(existing)) {
@@ -183,6 +188,13 @@ public class DocumentTemplates {
         }
         if (user.getUsername().equalsIgnoreCase((String) t.get("createdBy"))) {
             throw new NoAuthorizationException("You drafted this template version, so another person publishes it.");
+        }
+        // An older draft never replaces a newer published version.
+        Integer newer = jdbc.queryForObject("select max(version_no) from doc_template where code = ? and version_no > ?"
+                + " and status in ('APPROVED', 'RETIRED')", Integer.class, code, version);
+        if (newer != null) {
+            throw new ConflictException(code + " v" + newer + " was published after v" + version + " was drafted, so v"
+                    + version + " cannot be published: draft a new version instead.");
         }
         List<String> problems = validate((String) t.get("kind"), (String) t.get("body"), (String) t.get("requiredFields"),
                 ((Number) t.get("maxPages")).intValue());

@@ -86,6 +86,32 @@ class MigrationApiTest {
                 .andExpect(jsonPath("$.rows[0].error").value(containsString("legacyId")));
     }
 
+    @Test
+    void aPolicyRowNeedsACatalogueProductAndSaysWhichReferenceIsNotLoaded() throws Exception {
+        mockMvc.perform(json(post("/migration/batches"), "admin", "{\"entityType\":\"POLICY\",\"sourceSystem\":\"LEGACY-X\","
+                        + "\"externalBatchId\":\"POL-CHECKS\",\"rows\":["
+                        + "{\"legacyId\":\"PX-1\",\"customerRef\":\"CUS-1001\",\"product\":\"No Such Product\","
+                        + "\"sumAssured\":\"1000\",\"premium\":\"10\",\"inceptionDate\":\"2024-01-01\"},"
+                        + "{\"legacyId\":\"PX-2\",\"customerLegacyId\":\"CX-404\",\"product\":\"Term Life\","
+                        + "\"sumAssured\":\"1000\",\"premium\":\"10\",\"inceptionDate\":\"2024-01-01\"},"
+                        + "{\"legacyId\":\"PX-3\",\"customerRef\":\"CUS-NOPE\",\"product\":\"Term Life\","
+                        + "\"sumAssured\":\"1000\",\"premium\":\"10\",\"inceptionDate\":\"2024-01-01\"},"
+                        + "{\"legacyId\":\"PX-4\",\"product\":\"Term Life\",\"sumAssured\":\"1000\",\"premium\":\"10\"}]}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.reconciliation.rejected").value(4))
+                .andExpect(jsonPath("$.rows[0].error").value("No Such Product is not a product. Use the product's name,"
+                        + " e.g. Term Life"))
+                .andExpect(jsonPath("$.rows[1].error").value("Customer CX-404 from LEGACY-X is not loaded yet; load and"
+                        + " commit the customers first"))
+                .andExpect(jsonPath("$.rows[2].error").value("Customer CUS-NOPE is not in Nsure"))
+                .andExpect(jsonPath("$.rows[3].error").value("customerRef or customerLegacyId is required"));
+        mockMvc.perform(json(post("/migration/batches"), "admin", "{\"entityType\":\"CLAIM\",\"sourceSystem\":\"LEGACY-X\","
+                        + "\"externalBatchId\":\"CLM-CHECKS\",\"rows\":[{\"legacyId\":\"CX-C1\",\"policyLegacyId\":\"PX-404\","
+                        + "\"claimType\":\"Death\",\"amount\":\"100\"}]}"))
+                .andExpect(jsonPath("$.rows[0].error").value("Policy PX-404 from LEGACY-X is not loaded yet; load and"
+                        + " commit the policies first"));
+    }
+
     private static MockHttpServletRequestBuilder json(MockHttpServletRequestBuilder request, String user, String body) {
         return request.with(signedIn(user, "password")).contentType(MediaType.APPLICATION_JSON).content(body);
     }

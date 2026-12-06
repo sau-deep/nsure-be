@@ -185,6 +185,10 @@ public class GroupSchemeService {
         count(activity, "invoice(s)", "select count(i) from SchemeInvoice i where i.scheme = :s", scheme);
         count(activity, "claim(s)", "select count(c) from GroupClaim c where c.scheme = :s", scheme);
         countByRef(activity, "credit loan(s)", "select count(l) from GroupCreditLoan l where l.schemeRef = :ref", ref);
+        // A lender agreement is a contract with a third party, and lender files and statements are financial records.
+        countByRef(activity, "lender agreement(s)", "select count(a) from GroupLenderAgreement a where a.schemeRef = :ref", ref);
+        countByRef(activity, "lender file(s)", "select count(f) from GroupCreditFile f where f.schemeRef = :ref", ref);
+        countByRef(activity, "remittance statement(s)", "select count(r) from GroupCreditRemittance r where r.schemeRef = :ref", ref);
         countByRef(activity, "lifecycle request(s)", "select count(e) from SchemeEvent e where e.schemeRef = :ref", ref);
         count(activity, "renewal review(s)", "select count(r) from SchemeRenewal r where r.scheme = :s", scheme);
         if (!activity.isEmpty()) {
@@ -625,6 +629,14 @@ public class GroupSchemeService {
         return categoryImpact(scheme, category, body, effective);
     }
 
+    /** A month's premium on the cover at the rate plus the member's underwriting loading (as invoices bill it). */
+    private static BigDecimal loadedMonthly(BigDecimal cover, BigDecimal rate, SchemeMember m) {
+        BigDecimal loading = m.getLoadingPercent();
+        BigDecimal r = loading == null ? rate : rate.multiply(BigDecimal.ONE.add(loading.divide(BigDecimal.valueOf(100), 6,
+                java.math.RoundingMode.HALF_UP))).setScale(4, java.math.RoundingMode.HALF_UP);
+        return cover.multiply(r).divide(BigDecimal.valueOf(1000), 2, java.math.RoundingMode.HALF_UP);
+    }
+
     private Map<String, Object> categoryImpact(GroupScheme scheme, BenefitCategory category, JsonNode body,
             LocalDate effective) {
         BenefitCategory proposed = new BenefitCategory(scheme, category.getCode());
@@ -649,8 +661,9 @@ public class GroupSchemeService {
             BigDecimal next = proposed.coverFor(m.getSalary());
             coverNow = coverNow.add(m.getAcceptedCover());
             coverNew = coverNew.add(next);
-            premiumNow = premiumNow.add(category.monthlyPremium(m.getAcceptedCover()));
-            premiumNew = premiumNew.add(proposed.monthlyPremium(m.getAcceptedCover()));
+            // Priced as billed: the category rate plus the member's own underwriting loading.
+            premiumNow = premiumNow.add(loadedMonthly(m.getAcceptedCover(), category.getRatePerMille(), m));
+            premiumNew = premiumNew.add(loadedMonthly(m.getAcceptedCover(), proposed.getRatePerMille(), m));
             BigDecimal ceiling = m.getUnderwrittenCover() != null && m.getUnderwrittenCover()
                     .compareTo(proposed.getFreeCoverLimit()) > 0 ? m.getUnderwrittenCover() : proposed.getFreeCoverLimit();
             if (next.compareTo(ceiling) > 0) {

@@ -146,6 +146,13 @@ class LiveProvidersApiTest {
                 new BigDecimal("10.00"), "BWP", java.util.List.of()), null);
         assertThat(posted.status()).isEqualTo("POSTED");
         assertThat(posted.glReference()).isEqualTo("GL-1");
+        CorporateGl.Ack held = ledger.status("BAT-1");
+        assertThat(held.status()).isEqualTo("POSTED");
+        assertThat(held.debitTotal()).isEqualByComparingTo("10.00");
+        assertThat(held.creditTotal()).isEqualByComparingTo("10.00");
+        // A lost answer from the connected GL is no answer: the batch is then checked by batch id.
+        assertThat(ledger.send(new CorporateGl.ExportFile("BAT-2", 1, 1, new BigDecimal("10.00"),
+                new BigDecimal("10.00"), "BWP", java.util.List.of()), "TIMEOUT")).isNull();
 
         mockMvc.perform(post("/ops/monitoring/publish").with(signedIn("admin", "password")))
                 .andExpect(status().isOk())
@@ -173,9 +180,12 @@ class LiveProvidersApiTest {
                     "{\"result\":\"CLEAN\",\"detail\":\"Live scanner\"}"));
             server.createContext("/messages", exchange -> json(exchange, 200, "{\"accepted\":true}"));
             server.createContext("/gl/batches/status", exchange -> json(exchange, 200,
-                    "{\"status\":\"POSTED\",\"glReference\":\"GL-1\"}"));
-            server.createContext("/gl/batches", exchange -> json(exchange, 200,
-                    "{\"status\":\"POSTED\",\"glReference\":\"GL-1\"}"));
+                    "{\"status\":\"POSTED\",\"glReference\":\"GL-1\",\"debitTotal\":10.00,\"creditTotal\":10.00}"));
+            server.createContext("/gl/batches", exchange -> {
+                String sent = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                json(exchange, 200, sent.contains("\"TIMEOUT\"") ? "{\"status\":\"NO_ANSWER\"}"
+                        : "{\"status\":\"POSTED\",\"glReference\":\"GL-1\"}");
+            });
             server.createContext("/kyc", exchange -> json(exchange, 200,
                     "{\"outcome\":\"CLEAR\",\"evidenceRef\":\"KYC-1\"}"));
             server.start();

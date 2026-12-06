@@ -29,6 +29,12 @@ public class CareCashController {
         return rules.versions();
     }
 
+    /** What each rule value means and may be (label, range, choices in words), for the rule screens. */
+    @GetMapping("/rules/fields")
+    public List<CareCashRules.FieldView> ruleFields() {
+        return rules.fields();
+    }
+
     /** {effectiveFrom, reason, label?, rules: {key: value}}: proposes the next version for a second person. */
     @PostMapping("/rules")
     public CareCashRules.RuleSetView proposeRules(@RequestBody JsonNode body) {

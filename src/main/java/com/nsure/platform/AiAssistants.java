@@ -286,7 +286,9 @@ public class AiAssistants {
     @Transactional(readOnly = true)
     public List<Map<String, Object>> handoffs() {
         security.authenticatedUser().validateHasPermissionTo("READ_SERVICE_CASE");
-        return jdbc.queryForList("select * from ai_handoff order by id desc");
+        // camelCase keys, as the other lists return them (the database may report column names in capitals).
+        return jdbc.queryForList("select * from ai_handoff order by id desc").stream()
+                .map(com.nsure.portfolio.ProductControlsSupport::camel).toList();
     }
 
     /** {available}: simulates a model outage (or recovery) for the fallback test (NS-AIG-006). */

@@ -225,11 +225,20 @@ class ClaimWorkflowApiTest {
         mockMvc.perform(post("/portfolio/claims/" + claim + "/pay").with(signedIn("admin", "password")))
                 .andExpect(status().isUnprocessableEntity())
                 .andExpect(jsonPath("$.message").value(org.hamcrest.Matchers.containsString("verify")));
+        // NS-SH01-005: whoever enters the payout details does not verify them. Ticking "verified" while entering them
+        // keeps the new details, unverified, instead of refusing the save and losing them.
+        mockMvc.perform(json(put("/portfolio/claims/" + claim + "/payee"), "assessor",
+                        "{\"name\":\"Naledi Molefe\",\"relationship\":\"Spouse\",\"payoutMethod\":\"Bank Account\","
+                                + "\"accountRef\":\"62009988\",\"verified\":true}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.payee.name").value("Naledi Molefe"))
+                .andExpect(jsonPath("$.payee.accountRef").value(org.hamcrest.Matchers.containsString("9988")))
+                .andExpect(jsonPath("$.payee.verified").value(false));
+        // The same person cannot then verify the details they entered; someone else does.
         mockMvc.perform(json(put("/portfolio/claims/" + claim + "/payee"), "assessor",
                         "{\"name\":\"Naledi Molefe\",\"relationship\":\"Spouse\",\"payoutMethod\":\"Bank Account\","
                                 + "\"accountRef\":\"62009988\",\"verified\":true}"))
                 .andExpect(status().isForbidden());
-        // NS-SH01-005: whoever entered the payout details does not verify them; someone else does.
         mockMvc.perform(json(put("/portfolio/claims/" + claim + "/payee"), "assessor",
                         "{\"name\":\"Naledi Molefe\",\"relationship\":\"Spouse\",\"payoutMethod\":\"Bank Account\","
                                 + "\"accountRef\":\"62009988\"}"))

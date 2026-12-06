@@ -315,12 +315,65 @@ public class OpsService {
                 throw new IllegalArgumentException("validUntil is a date like 2027-12-31.");
             }
         }
+        String scope = required(body, "scopeRef").toUpperCase(Locale.ROOT);
+        checkPartnerLogin(username, type);
+        checkPartnerScope(type, scope);
         jdbc.update("delete from portal_account where username = ?", username);
         jdbc.update("insert into portal_account (username, portal_type, scope_ref, valid_until) values (?, ?, ?, ?)",
-                username, type, required(body, "scopeRef"), end);
+                username, type, scope, end);
         audit.record(user.getUsername(), "Portal access set", "User", username, type + " " + required(body, "scopeRef")
                 + (end == null ? "" : " until " + end));
         return jdbc.query("select * from portal_account order by username", ROW);
+    }
+
+    /**
+     * A timestamp written through JPA is stored in UTC (hibernate.jdbc.time_zone); read here with plain JDBC it comes
+     * back as the raw UTC wall time. Shown on the server clock like the same record read through JPA.
+     */
+    static Object fromUtc(Object value) {
+        return value instanceof LocalDateTime t
+                ? t.atOffset(java.time.ZoneOffset.UTC).atZoneSameInstant(java.time.ZoneId.systemDefault()).toLocalDateTime()
+                : value;
+    }
+
+    private static final Map<String, String> PARTNER_ROLE = Map.of("AGENT", "Agent / Broker", "EMPLOYER", "Employer",
+            "LENDER", "Lender");
+
+    /** A portal link is for an existing partner login holding that portal's role and no staff role. */
+    private void checkPartnerLogin(String username, String type) {
+        Integer users = jdbc.queryForObject("select count(*) from app_user where username = ?", Integer.class, username);
+        if (users == null || users == 0) {
+            throw new IllegalArgumentException("There is no login " + username + ": create it in Access first.");
+        }
+        List<String> roles = jdbc.queryForList("select r.name from app_user u join app_user_role ur on ur.user_id = u.id"
+                + " join app_role r on r.id = ur.role_id where u.username = ?", String.class, username);
+        if (!roles.contains(PARTNER_ROLE.get(type))) {
+            throw new IllegalArgumentException(username + " does not hold the " + PARTNER_ROLE.get(type) + " role, so it"
+                    + " cannot use the " + type.toLowerCase(Locale.ROOT) + " portal.");
+        }
+        List<String> other = roles.stream().filter(r -> !PARTNER_ROLE.containsValue(r)).toList();
+        if (!other.isEmpty()) {
+            throw new IllegalArgumentException(username + " is a staff login (" + String.join(", ", other)
+                    + "): a portal link is only for a partner login.");
+        }
+    }
+
+    /** The intermediary, scheme or lender the link names must be on record. */
+    private void checkPartnerScope(String type, String scope) {
+        String sql = switch (type) {
+            case "AGENT" -> "select count(*) from dist_intermediary where record_ref = ?";
+            case "EMPLOYER" -> "select count(*) from ins_scheme where record_ref = ?";
+            default -> "select count(*) from crd_lender where record_ref = ?";
+        };
+        Integer found = jdbc.queryForObject(sql, Integer.class, scope);
+        if (found == null || found == 0) {
+            String what = switch (type) {
+                case "AGENT" -> "intermediary";
+                case "EMPLOYER" -> "scheme";
+                default -> "lender";
+            };
+            throw new IllegalArgumentException("There is no " + what + " " + scope + ".");
+        }
     }
 
     /** {reason}: removes a login's portal link; it takes effect on the login's next request (AT-SH11-02). */
@@ -408,9 +461,10 @@ public class OpsService {
         if (start < 0 || end > 24 || start >= end) {
             throw new IllegalArgumentException("Working hours must satisfy 0 ≤ start < end ≤ 24.");
         }
+        String days = calendarDays(required(body, "workingDays"));
+        String holidays = calendarHolidays(textOr(body, "holidays", ""));
         jdbc.update("update wf_calendar set work_start_hour = ?, work_end_hour = ?, working_days = ?, holidays = ?"
-                + " where id = 1", start, end, required(body, "workingDays").toUpperCase(Locale.ROOT),
-                textOr(body, "holidays", ""));
+                + " where id = 1", start, end, days, holidays);
         audit.record(user.getUsername(), "Business calendar changed", "Calendar", "1", null);
         return workflow();
     }
@@ -421,6 +475,16 @@ public class OpsService {
      * sub-minute gap before the close that never gets used, so the due time would stop at the end of the first day.
      */
     public static LocalDateTime addWorkingMinutes(LocalDateTime start, long minutes, Map<String, Object> calendar) {
+        // Working hours, days and holidays are the insurer's (Botswana time): count on that clock, answer on the
+        // server clock like every recorded-at time.
+        if (start == null) {
+            return null;
+        }
+        return com.nsure.common.BusinessTime.toServer(
+                addOnWallClock(com.nsure.common.BusinessTime.toLocal(start), minutes, calendar));
+    }
+
+    private static LocalDateTime addOnWallClock(LocalDateTime start, long minutes, Map<String, Object> calendar) {
         int open = (Integer) calendar.get("workStartHour");
         int close = (Integer) calendar.get("workEndHour");
         Set<DayOfWeek> days = workingDays(calendar);
@@ -453,6 +517,11 @@ public class OpsService {
         if (from == null || to == null || !to.isAfter(from)) {
             return 0;
         }
+        return minutesOnWallClock(com.nsure.common.BusinessTime.toLocal(from), com.nsure.common.BusinessTime.toLocal(to),
+                calendar);
+    }
+
+    private static long minutesOnWallClock(LocalDateTime from, LocalDateTime to, Map<String, Object> calendar) {
         int open = (Integer) calendar.get("workStartHour");
         int close = (Integer) calendar.get("workEndHour");
         Set<DayOfWeek> days = workingDays(calendar);
@@ -475,6 +544,46 @@ public class OpsService {
         return total;
     }
 
+    private static final List<String> DAY_CODES = List.of("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN");
+
+    /** Working days as known day codes (MON..SUN), each once: anything else is refused, never read as Sunday. */
+    static String calendarDays(String value) {
+        java.util.LinkedHashSet<String> days = new java.util.LinkedHashSet<>();
+        for (String raw : value.split(",")) {
+            String code = raw.trim().toUpperCase(Locale.ROOT);
+            if (code.isEmpty()) {
+                continue;
+            }
+            if (!DAY_CODES.contains(code)) {
+                throw new IllegalArgumentException("Unknown working day " + raw.trim()
+                        + ": use MON, TUE, WED, THU, FRI, SAT or SUN, separated by commas.");
+            }
+            days.add(code);
+        }
+        if (days.isEmpty()) {
+            throw new IllegalArgumentException("Give at least one working day.");
+        }
+        return DAY_CODES.stream().filter(days::contains).collect(Collectors.joining(","));
+    }
+
+    /** Holidays as real dates (YYYY-MM-DD), sorted and each once. */
+    static String calendarHolidays(String value) {
+        java.util.TreeSet<String> dates = new java.util.TreeSet<>();
+        for (String raw : value.split(",")) {
+            String date = raw.trim();
+            if (date.isEmpty()) {
+                continue;
+            }
+            try {
+                dates.add(LocalDate.parse(date).toString());
+            } catch (java.time.format.DateTimeParseException e) {
+                throw new IllegalArgumentException("Holiday " + date + " is not a date: write dates as YYYY-MM-DD,"
+                        + " separated by commas.");
+            }
+        }
+        return String.join(",", dates);
+    }
+
     private static Set<DayOfWeek> workingDays(Map<String, Object> calendar) {
         return Arrays.stream(String.valueOf(calendar.get("workingDays")).split(","))
                 .map(d -> switch (d.trim()) {
@@ -484,8 +593,9 @@ public class OpsService {
                     case "THU" -> DayOfWeek.THURSDAY;
                     case "FRI" -> DayOfWeek.FRIDAY;
                     case "SAT" -> DayOfWeek.SATURDAY;
-                    default -> DayOfWeek.SUNDAY;
-                }).collect(Collectors.toSet());
+                    case "SUN" -> DayOfWeek.SUNDAY;
+                    default -> null;
+                }).filter(java.util.Objects::nonNull).collect(Collectors.toSet());
     }
 
     private static Set<String> holidays(Map<String, Object> calendar) {
@@ -539,6 +649,7 @@ public class OpsService {
             for (Map<String, Object> d : jdbc.query("select d.id, d.document_type, d.file_name, d.status, d.uploaded_at,"
                     + " d.uploaded_by, p.record_ref as owner_ref, p.customer_ref, p.customer_name from ins_policy_document d"
                     + " join ins_policy p on p.id = d.policy_id", ROW)) {
+                d.put("uploadedAt", fromUtc(d.get("uploadedAt")));
                 d.put("docKey", "P:" + d.get("id"));
                 d.put("documentClass", "Policy document");
                 d.put("ownerKind", "POLICY");
@@ -551,6 +662,7 @@ public class OpsService {
             for (Map<String, Object> d : jdbc.query("select d.id, d.document_type, d.file_name, d.status, d.uploaded_at,"
                     + " d.uploaded_by, d.scan_status, c.record_ref as owner_ref, c.customer_ref, c.customer_name"
                     + " from ins_claim_document d join ins_claim c on c.id = d.claim_id", ROW)) {
+                d.put("uploadedAt", fromUtc(d.get("uploadedAt")));
                 d.put("docKey", "C:" + d.get("id"));
                 d.put("documentClass", "Claim evidence");
                 d.put("ownerKind", "CLAIM");
@@ -562,6 +674,7 @@ public class OpsService {
             for (Map<String, Object> d : jdbc.query("select q.id, q.document_type, q.file_name, q.status, q.uploaded_at,"
                     + " q.uploaded_by, q.owner_ref, c.customer_ref, c.customer_name from doc_quarantine q join ins_claim c"
                     + " on c.id = q.owner_id where q.owner_kind = 'CLAIM' and q.status <> 'RELEASED'", ROW)) {
+                d.put("uploadedAt", fromUtc(d.get("uploadedAt")));
                 d.put("docKey", "U:" + d.get("id"));
                 d.put("documentClass", "Claim evidence");
                 d.put("ownerKind", "CLAIM");
@@ -583,7 +696,7 @@ public class OpsService {
                 v.put("documentType", "Invoice " + d.get("billingPeriod"));
                 v.put("fileName", d.get("recordRef") + ".pdf");
                 v.put("status", "CURRENT");
-                v.put("uploadedAt", d.get("issuedAt"));
+                v.put("uploadedAt", fromUtc(d.get("issuedAt")));
                 v.put("ownerRef", d.get("schemeRef"));
                 v.put("customerName", d.get("schemeName"));
                 v.put("generatedOnDemand", true);
@@ -601,7 +714,10 @@ public class OpsService {
                 v.put("documentType", "Certificate of cover");
                 v.put("fileName", d.get("schemeRef") + "-" + d.get("memberKey") + "-certificate.pdf");
                 v.put("status", "CURRENT");
-                v.put("uploadedAt", d.get("joinDate") == null ? null : ((java.time.LocalDate) d.get("joinDate")).atStartOfDay());
+                // The join date at the start of the insurer's day, on the server clock like every other stored time.
+                v.put("uploadedAt", d.get("joinDate") == null ? null : ((java.time.LocalDate) d.get("joinDate"))
+                        .atStartOfDay(com.nsure.common.BusinessTime.zone()).withZoneSameInstant(java.time.ZoneId.systemDefault())
+                        .toLocalDateTime());
                 v.put("ownerRef", d.get("schemeRef") + "/" + d.get("memberKey"));
                 v.put("customerRef", d.get("partyRef"));
                 v.put("customerName", d.get("firstName") + " " + d.get("lastName"));
@@ -616,6 +732,7 @@ public class OpsService {
             for (Map<String, Object> d : jdbc.query("select d.id, d.document_type, d.file_name, d.status, d.uploaded_at,"
                     + " d.uploaded_by, d.customer_ref, c.name as customer_name from pty_identity_document d left join"
                     + " ins_customer c on c.record_ref = d.customer_ref", ROW)) {
+                d.put("uploadedAt", fromUtc(d.get("uploadedAt")));
                 d.put("docKey", "D:" + d.get("id"));
                 d.put("documentClass", "Identity evidence");
                 d.put("ownerKind", "IDENTITY");
@@ -647,7 +764,7 @@ public class OpsService {
             if (!term.isEmpty() && !details && !Boolean.TRUE.equals(d.get("contentMatch"))) {
                 continue;
             }
-            LocalDate stored = ((LocalDateTime) d.get("uploadedAt")).toLocalDate();
+            LocalDate stored = com.nsure.common.BusinessTime.toLocal((LocalDateTime) d.get("uploadedAt")).toLocalDate();
             if ((party != null && !party.equalsIgnoreCase(String.valueOf(d.get("customerRef"))))
                     || (owner != null && !owner.equalsIgnoreCase(String.valueOf(d.get("ownerRef"))))
                     || (docClass != null && !docClass.equals(d.get("documentClass")))

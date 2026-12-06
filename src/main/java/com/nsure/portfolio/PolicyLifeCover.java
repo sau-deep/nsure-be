@@ -179,6 +179,13 @@ public class PolicyLifeCover {
         this.ceaseReason = reason;
     }
 
+    /** Puts a ceased life back on cover, as it was before it was ceased (a correction of the removal). */
+    public void reinstate() {
+        this.lifeStatus = "ACTIVE";
+        this.effectiveTo = null;
+        this.ceaseReason = null;
+    }
+
     public void setMonthlyPremium(BigDecimal monthlyPremium) {
         this.monthlyPremium = monthlyPremium;
     }

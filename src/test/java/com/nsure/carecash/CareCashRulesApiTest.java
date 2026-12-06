@@ -228,6 +228,25 @@ class CareCashRulesApiTest {
         return policy;
     }
 
+    /** Screens show each rule in words: its label, range and choices; the codes stay in the backend. */
+    @Test
+    void ruleFieldsDescribeEveryValueInWords() throws Exception {
+        mockMvc.perform(get("/care-cash/rules/fields").with(signedIn("admin", "password")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[?(@.key == 'qualifyingNights')].label")
+                        .value(hasItem("Minimum nights for an admission to qualify")))
+                .andExpect(jsonPath("$[?(@.key == 'qualifyingNights')].min").value(hasItem(1)))
+                .andExpect(jsonPath("$[?(@.key == 'annualReset')].options[*].label")
+                        .value(org.hamcrest.Matchers.containsInAnyOrder("On the cover anniversary", "On 1 January")))
+                .andExpect(jsonPath("$[?(@.key == 'annualReset')].options[*].value")
+                        .value(org.hamcrest.Matchers.containsInAnyOrder("COVER_ANNIVERSARY", "CALENDAR_YEAR")));
+        // A wrong choice is explained in words, not in codes.
+        mockMvc.perform(json(post("/care-cash/rules"), "configurator", "{\"reason\":\"Bad choice\",\"rules\":{\"annualReset\":\"WEEKLY\"}}"))
+                .andExpect(status().isUnprocessableEntity())
+                .andExpect(jsonPath("$.message").value(containsString("On the cover anniversary; On 1 January")))
+                .andExpect(jsonPath("$.message").value(org.hamcrest.Matchers.not(containsString("CALENDAR_YEAR"))));
+    }
+
     private static MockHttpServletRequestBuilder json(MockHttpServletRequestBuilder request, String user, String body) {
         return request.with(signedIn(user, "password")).contentType(MediaType.APPLICATION_JSON).content(body);
     }

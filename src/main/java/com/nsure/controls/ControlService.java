@@ -129,8 +129,9 @@ public class ControlService {
         if (wasEnabled && !newEnabled) {
             alerts.raise(StaffAlertService.CONTROL_DISABLED, "READ_CONTROL",
                     "Control switched off: " + control.getName(),
-                    control.getName() + " (" + key + ") was switched off by " + actor.getUsername() + ". Reason: " + why
-                            + ". While it is off: " + control.getDescription(),
+                    control.getName() + " (" + key + ") was switched off by " + actor.getUsername() + ". Reason: "
+                            // the reason's own closing full stop is dropped, so the sentence ends with exactly one
+                            + why.replaceAll("[.\\s]+$", "") + ". While it is off: " + control.getDescription(),
                     "control-off:" + key + ":" + row.getId(), actor.getUsername());
             Map<String, Object> payload = new LinkedHashMap<>();
             payload.put("controlKey", key);

@@ -105,4 +105,45 @@ class OpsApiTest {
         org.assertj.core.api.Assertions.assertThat(OpsService.addWorkingHours(opened, 72, calendar))
                 .isEqualTo(java.time.LocalDateTime.of(2026, 12, 3, 11, 32, 52, 935_911_000));
     }
+
+    @Test
+    void theCalendarRefusesUnknownDaysAndHolidays() throws Exception {
+        // An unknown day code was saved and read as Sunday; a bad holiday was saved and ignored.
+        for (String bad : new String[] {
+                "{\"workStartHour\":8,\"workEndHour\":17,\"workingDays\":\"MON,FUNDAY\",\"holidays\":\"\"}",
+                "{\"workStartHour\":8,\"workEndHour\":17,\"workingDays\":\"MONDAY\",\"holidays\":\"\"}",
+                "{\"workStartHour\":8,\"workEndHour\":17,\"workingDays\":\"MON\",\"holidays\":\"2026-13-45\"}"}) {
+            mockMvc.perform(put("/ops/workflow/calendar").with(signedIn("admin", "password"))
+                            .contentType(MediaType.APPLICATION_JSON).content(bad))
+                    .andExpect(status().isUnprocessableEntity());
+        }
+        // Lower case, spaces and repeats are tidied: days in week order, holidays sorted.
+        mockMvc.perform(put("/ops/workflow/calendar").with(signedIn("admin", "password"))
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"workStartHour\":8,\"workEndHour\":17,"
+                                + "\"workingDays\":\"fri, mon,TUE,wed,thu,mon\",\"holidays\":\"2027-01-01, 2026-12-25\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.calendar.workingDays").value("MON,TUE,WED,THU,FRI"))
+                .andExpect(jsonPath("$.calendar.holidays").value("2026-12-25,2027-01-01"));
+    }
+
+    @Test
+    void aPortalLinkNeedsAPartnerLoginAndAPartnerOnRecord() throws Exception {
+        String[][] refused = {
+                {"nobody-xyz", "AGENT", "INT-00001"}, // no such login
+                {"secadmin", "AGENT", "INT-00001"}, // a staff login
+                {"lender", "AGENT", "INT-00001"}, // not an agent login
+                {"agent", "AGENT", "INT-99999"}, // no such intermediary
+                {"employer", "EMPLOYER", "SCH-999"}}; // no such scheme
+        for (String[] r : refused) {
+            mockMvc.perform(put("/ops/portal-accounts").with(signedIn("admin", "password"))
+                            .contentType(MediaType.APPLICATION_JSON).content("{\"username\":\"" + r[0] + "\",\"portalType\":\""
+                                    + r[1] + "\",\"scopeRef\":\"" + r[2] + "\"}"))
+                    .andExpect(status().isUnprocessableEntity());
+        }
+        mockMvc.perform(put("/ops/portal-accounts").with(signedIn("admin", "password"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"username\":\"agent\",\"portalType\":\"AGENT\",\"scopeRef\":\"int-00001\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[?(@.username == 'agent')].scopeRef").value("INT-00001"));
+    }
 }

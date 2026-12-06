@@ -445,10 +445,16 @@ public class MigrationService {
 
     private String validatePolicy(String system, JsonNode row) {
         if (customerOf(system, row) == null) {
-            return "customerRef or a mapped customerLegacyId is required";
+            return unresolved(system, row, "Customer", "customerRef", "customerLegacyId", "customers");
         }
-        if (row.path("product").asText("").isBlank()) {
+        String product = row.path("product").asText("").trim();
+        if (product.isEmpty()) {
             return "product is required";
+        }
+        // A policy sells a catalogue product by its name; one that is not a product would never price or service.
+        Integer products = jdbc.queryForObject("select count(*) from ins_product where name = ?", Integer.class, product);
+        if (products == null || products == 0) {
+            return product + " is not a product. Use the product's name, e.g. Term Life";
         }
         if (money(row, "sumAssured") == null || money(row, "premium") == null) {
             return "sumAssured and premium are required amounts";
@@ -462,7 +468,7 @@ public class MigrationService {
 
     private String validateClaim(String system, JsonNode row) {
         if (policyOf(system, row) == null) {
-            return "policyRef or a mapped policyLegacyId is required";
+            return unresolved(system, row, "Policy", "policyRef", "policyLegacyId", "policies");
         }
         if (row.path("claimType").asText("").isBlank()) {
             return "claimType is required";
@@ -536,6 +542,21 @@ public class MigrationService {
     }
 
     /** The Nsure customer a policy row names, or null when it names neither a reference nor a mapped legacy id. */
+    /** Why a customer or policy the row names was not found: not given, not in Nsure, or not loaded yet. */
+    private static String unresolved(String system, JsonNode row, String what, String refField, String legacyField,
+            String plural) {
+        String ref = row.path(refField).asText("").trim();
+        if (!ref.isEmpty()) {
+            return what + " " + ref + " is not in Nsure";
+        }
+        String legacy = row.path(legacyField).asText("").trim();
+        if (!legacy.isEmpty()) {
+            return what + " " + legacy + " from " + system + " is not loaded yet; load and commit the " + plural
+                    + " first";
+        }
+        return refField + " or " + legacyField + " is required";
+    }
+
     private String customerOf(String system, JsonNode row) {
         String ref = row.path("customerRef").asText("").trim();
         if (!ref.isEmpty()) {

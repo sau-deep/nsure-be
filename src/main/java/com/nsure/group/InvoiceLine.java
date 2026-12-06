@@ -90,6 +90,10 @@ public class InvoiceLine {
     @Column(name = "paid_amount", nullable = false, precision = 15, scale = 2)
     private BigDecimal paidAmount;
 
+    public String getBenefitCode() {
+        return benefitCode;
+    }
+
     void paid(BigDecimal amount) {
         this.paidAmount = (paidAmount == null ? BigDecimal.ZERO.setScale(2) : paidAmount).add(amount);
     }

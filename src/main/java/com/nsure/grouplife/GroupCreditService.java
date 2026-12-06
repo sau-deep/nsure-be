@@ -301,11 +301,11 @@ public class GroupCreditService {
         if (!control.isMissingNode() && !control.isNull()) {
             BigDecimal total = BigDecimal.ZERO;
             for (JsonNode r : rows) {
-                total = total.add(new BigDecimal(r.path("loanAmount").asText("0")));
+                BigDecimal loan = amount(r, "loanAmount", "loanAmount of " + r.path("lenderLoanId").asText("a row"));
+                total = total.add(loan == null ? BigDecimal.ZERO : loan);
             }
             int rowCount = control.path("rowCount").asInt(-1);
-            BigDecimal declared = control.hasNonNull("totalLoanAmount")
-                    ? new BigDecimal(control.get("totalLoanAmount").asText()) : null;
+            BigDecimal declared = amount(control, "totalLoanAmount", "The declared control total");
             if (rowCount != rows.size() || declared != null && declared.compareTo(total) != 0) {
                 out.put("status", "REJECTED");
                 out.put("reason", "Control totals do not reconcile: the file has " + rows.size() + " row(s) totalling "
@@ -541,6 +541,19 @@ public class GroupCreditService {
         outbox.publish(Events.BORROWER_COVER_ACTIVATED, l.certificateNo, data, actor);
     }
 
+    /** A lender-file amount: blank or absent is null; anything else must be a number, named in the error. */
+    private static BigDecimal amount(JsonNode node, String field, String what) {
+        JsonNode v = node.path(field);
+        if (v.isMissingNode() || v.isNull() || v.asText("").isBlank()) {
+            return null;
+        }
+        try {
+            return new BigDecimal(v.asText().trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(what + " must be a number, not \"" + v.asText() + "\".");
+        }
+    }
+
     private static BigDecimal single(BigDecimal cover, BigDecimal rate, int term) {
         return cover.multiply(rate).multiply(BigDecimal.valueOf(term)).divide(THOUSAND, 2, RoundingMode.HALF_UP);
     }
@@ -652,14 +665,14 @@ public class GroupCreditService {
         LocalDate asOf = optional(body, "asOfDate") == null ? com.nsure.common.BusinessTime.today() : LocalDate.parse(optional(body, "asOfDate"));
         BigDecimal balanceTotal = BigDecimal.ZERO;
         for (JsonNode r : rows) {
-            if (r.hasNonNull("balance")) {
-                balanceTotal = balanceTotal.add(new BigDecimal(r.get("balance").asText()));
+            BigDecimal balance = amount(r, "balance", "balance of " + r.path("lenderLoanId").asText("a row"));
+            if (balance != null) {
+                balanceTotal = balanceTotal.add(balance);
             }
         }
         JsonNode control = body.path("controlTotals");
         int declaredRows = control.path("rowCount").asInt(-1);
-        BigDecimal declaredBalance = control.hasNonNull("totalBalance") ? new BigDecimal(control.get("totalBalance").asText())
-                : null;
+        BigDecimal declaredBalance = amount(control, "totalBalance", "The declared control total");
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("fileReference", ref);
         out.put("schemaVersion", version);
@@ -1059,6 +1072,9 @@ public class GroupCreditService {
         l.status = "CANCELLATION".equals(reason) ? "CANCELLED" : "SETTLED";
         l.settledOn = date;
         l.coverEndDate = date;
+        // A settled or cancelled loan owes nothing: the reported balance closes at zero (the refund was priced above).
+        l.balance = Money.of(BigDecimal.ZERO);
+        l.balanceDate = date;
         l.refund = c.refund;
         l.note = cut(("CANCELLATION".equals(reason) ? "Cancelled: " : "Settled early: ") + c.formula, 300);
         for (CreditPremium p : em.createQuery("select p from GroupCreditPremium p where p.loanId = :id"

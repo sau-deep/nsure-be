@@ -60,6 +60,13 @@ public final class ServicingRecords {
         BigDecimal reinsuranceEffect;
         @Column(name = "hold_reason", length = 500)
         String holdReason;
+        /**
+         * What the endorsement replaced, recorded when it is applied (old payer, owner, frequency, contact details or
+         * plan, and the life, rider or beneficiary rows it created or ended), so a correction can put it all back.
+         * Null for an endorsement applied before these values were recorded.
+         */
+        @Column(name = "restore_json", length = 4000)
+        String restoreJson;
         @Column(name = "requested_by", nullable = false, length = 100)
         String requestedBy;
         @Column(name = "requested_at", nullable = false)

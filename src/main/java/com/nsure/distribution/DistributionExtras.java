@@ -70,7 +70,7 @@ public class DistributionExtras {
     @Transactional
     public Map<String, Object> addBand(JsonNode body) {
         AppUser user = user("MANAGE_DISTRIBUTION");
-        String product = required(body, "product");
+        String product = com.nsure.portfolio.ProductControls.requireProduct(jdbc, required(body, "product"));
         String type = required(body, "intermediaryType").toUpperCase(Locale.ROOT);
         BigDecimal rate = new BigDecimal(required(body, "ratePercent"));
         if (rate.signum() < 0 || rate.compareTo(BigDecimal.valueOf(100)) > 0) {
@@ -122,7 +122,7 @@ public class DistributionExtras {
     @Transactional
     public Map<String, Object> savePersistencyRule(JsonNode body) {
         AppUser user = user("MANAGE_DISTRIBUTION");
-        String product = required(body, "product");
+        String product = com.nsure.portfolio.ProductControls.requireProduct(jdbc, required(body, "product"));
         String type = required(body, "intermediaryType").toUpperCase(Locale.ROOT);
         Integer months = integer(body, "monthsInForce");
         BigDecimal min = new BigDecimal(required(body, "minPersistencyPercent"));
@@ -224,8 +224,14 @@ public class DistributionExtras {
     /** {batchRef, bankReference, amount, valueDate}: the bank's confirmation of a paid batch (mock bank file). */
     @Transactional
     public Map<String, Object> bankConfirmation(JsonNode body) {
-        AppUser user = user("MANAGE_DISTRIBUTION");
-        String batch = required(body, "batchRef");
+        // The URL rule grants this to PAY_COMMISSION; checking the same permission here keeps the two in step.
+        AppUser user = user("PAY_COMMISSION");
+        String batch = required(body, "batchRef").trim();
+        Integer known = jdbc.queryForObject("select count(*) from dist_payment_batch where record_ref = ?", Integer.class,
+                batch);
+        if (known == null || known == 0) {
+            throw new NotFoundException("Payment batch " + batch + " not found");
+        }
         jdbc.update("insert into dist_bank_confirmation (batch_ref, bank_reference, amount, value_date, recorded_by,"
                         + " recorded_at) values (?, ?, ?, ?, ?, ?)", batch, required(body, "bankReference"),
                 new BigDecimal(required(body, "amount")), LocalDate.parse(required(body, "valueDate")),

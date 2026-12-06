@@ -518,8 +518,10 @@ public class ClaimWorkflow {
             claim.clearPayoutVerification();
             claim.payeeChangedBy(actor.getUsername());
         }
-        if (payee.verified()) {
-            // NS-SH01-005: a sensitive payment-detail change is verified by someone other than whoever entered it.
+        // NS-SH01-005: a sensitive payment-detail change is verified by someone other than whoever entered it. When the
+        // same save enters or changes the details, they are kept unverified for someone else to check (the answer's
+        // payee shows it), rather than the whole save being refused and the details lost.
+        if (payee.verified() && !changed) {
             if (actor.getUsername().equalsIgnoreCase(claim.getPayeeChangedBy())) {
                 throw new com.nsure.security.exception.NoAuthorizationException("You entered these payout details, so"
                         + " someone else verifies them against the claim documents.");

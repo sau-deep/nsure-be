@@ -40,7 +40,32 @@ public class PolicyRider {
     @Column(name = "recorded_at", nullable = false)
     private LocalDateTime recordedAt;
 
+    /** When a correction took the rider off (the row stays as history), and why. */
+    @Column(name = "ended_on")
+    private LocalDate endedOn;
+
+    @Column(name = "end_reason", length = 300)
+    private String endReason;
+
     protected PolicyRider() {
+    }
+
+    Long getId() {
+        return id;
+    }
+
+    String getRiderCode() {
+        return riderCode;
+    }
+
+    boolean isEnded() {
+        return endedOn != null;
+    }
+
+    /** Takes the rider off the policy from {@code on}; its row stays readable. */
+    void end(LocalDate on, String reason) {
+        this.endedOn = on;
+        this.endReason = reason;
     }
 
     PolicyRider(String policyRef, String riderCode, BigDecimal monthlyPremium, BigDecimal coverAmount,

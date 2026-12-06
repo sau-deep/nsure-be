@@ -112,6 +112,27 @@ class GapClosureApiTest {
                         + "\"FEE\",\"name\":\"Policy fee\",\"basis\":\"FIXED\",\"value\":\"5\"}"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.components[0].name").value("Policy fee"));
+        // A component under a product code or a name that is not a product would never be applied by a quote.
+        for (String product : new String[] {"No Such Product", "TL-ESS"}) {
+            mockMvc.perform(json(put("/portfolio/price-components"), "admin", "{\"product\":\"" + product
+                            + "\",\"componentType\":\"DISCOUNT\",\"name\":\"Online\",\"basis\":\"PERCENT\",\"value\":\"5\"}"))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.message").value(containsString(product + " is not a product")));
+        }
+        // The same for a claim limit, a commission band and a persistency rule.
+        mockMvc.perform(json(put("/portfolio/claim-limits"), "admin", "{\"product\":\"No Such Product\",\"claimType\":"
+                        + "\"Death benefit\",\"maxPerEvent\":1000,\"accidentMultiplier\":1,\"description\":\"x\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value(containsString("No Such Product is not a product")));
+        mockMvc.perform(json(post("/distribution/commission-bands"), "admin", "{\"product\":\"TL-ESS\","
+                        + "\"intermediaryType\":\"BROKER\",\"intermediaryLevel\":\"GOLD\",\"premiumBasis\":\"MONTHLY\","
+                        + "\"fromMonth\":1,\"toMonth\":12,\"agreementVersion\":1,\"ratePercent\":20}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value(containsString("TL-ESS is not a product")));
+        mockMvc.perform(json(put("/distribution/persistency-rules"), "admin", "{\"product\":\"No Such Product\","
+                        + "\"intermediaryType\":\"AGENT\",\"monthsInForce\":12,\"minPersistencyPercent\":80,\"bonusPercent\":10}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value(containsString("No Such Product is not a product")));
         mockMvc.perform(get("/portfolio/claim-limits?product=Family Funeral").with(signedIn("admin", "password")))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[*].claimType", hasItem("Funeral benefit")));

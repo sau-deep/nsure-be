@@ -87,6 +87,29 @@ class DocumentTemplateApiTest {
                 .isEqualTo("Template WELCOME_LETTER v1");
     }
 
+    @Test
+    void aNewTemplateCannotReuseACodeAndAnOlderDraftNeverReplacesANewerVersion() throws Exception {
+        String draft = "{\"code\":\"ORDER_LETTER\",\"kind\":\"LETTER\",\"title\":\"%s\",\"body\":\"Dear {{customerName}}\"%s}";
+        mockMvc.perform(json(post("/portfolio/document-templates"), "admin", draft.formatted("First", ",\"newTemplate\":true")))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.versionNo").value(1));
+        // "New template" with a code already in use is refused; "New version" adds v2.
+        mockMvc.perform(json(post("/portfolio/document-templates"), "admin", draft.formatted("Copy", ",\"newTemplate\":true")))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.message").value(containsString("already exists")));
+        mockMvc.perform(json(post("/portfolio/document-templates"), "admin", draft.formatted("Second", "")))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.versionNo").value(2));
+        mockMvc.perform(post("/portfolio/document-templates/ORDER_LETTER/versions/2/approve")
+                        .with(signedIn("secadmin", "password")))
+                .andExpect(status().isOk());
+        // v1 is older than the published v2: publishing it is refused and v2 stays live.
+        mockMvc.perform(post("/portfolio/document-templates/ORDER_LETTER/versions/1/approve")
+                        .with(signedIn("secadmin", "password")))
+                .andExpect(status().isConflict());
+        mockMvc.perform(get("/portfolio/document-templates").with(signedIn("admin", "password")))
+                .andExpect(jsonPath("$.templates[?(@.code == 'ORDER_LETTER' && @.versionNo == 2)].status").value(hasItem("APPROVED")))
+                .andExpect(jsonPath("$.templates[?(@.code == 'ORDER_LETTER' && @.versionNo == 1)].status").value(hasItem("DRAFT")));
+    }
+
     private static MockHttpServletRequestBuilder json(MockHttpServletRequestBuilder request, String user, String body) {
         return request.with(signedIn(user, "password")).contentType(MediaType.APPLICATION_JSON).content(body);
     }

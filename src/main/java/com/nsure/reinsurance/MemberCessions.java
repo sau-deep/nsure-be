@@ -41,10 +41,28 @@ public class MemberCessions {
         BigDecimal share = treaty.getCededPercent().divide(HUNDRED, 6, RoundingMode.HALF_UP);
         List<InvoiceLine> lines = em.createQuery("select l from InvoiceLine l where l.invoice.ref = :ref", InvoiceLine.class)
                 .setParameter("ref", invoiceRef).getResultList();
-        for (InvoiceLine line : lines) {
-            String benefit = line.getCategoryCode() == null ? "GLA" : line.getCategoryCode();
+        // Each member's share is rounded to the cent; the rounding left over is put on the largest line so the member
+        // rows add up to the scheme-level cession (premium × share, rounded once), not a cent or two either side.
+        List<InvoiceLine> priced = lines.stream().filter(l -> l.getPremium() != null && l.getPremium().signum() != 0)
+                .toList();
+        BigDecimal total = priced.stream().map(InvoiceLine::getPremium).reduce(BigDecimal.ZERO, BigDecimal::add)
+                .multiply(share).setScale(2, RoundingMode.HALF_UP);
+        Map<InvoiceLine, BigDecimal> ceded = new LinkedHashMap<>();
+        for (InvoiceLine line : priced) {
+            ceded.put(line, line.getPremium().multiply(share).setScale(2, RoundingMode.HALF_UP));
+        }
+        BigDecimal leftOver = total.subtract(ceded.values().stream().reduce(BigDecimal.ZERO, BigDecimal::add));
+        if (leftOver.signum() != 0 && !priced.isEmpty()) {
+            InvoiceLine largest = priced.stream().max(java.util.Comparator.comparing(InvoiceLine::getPremium)).get();
+            ceded.merge(largest, leftOver, BigDecimal::add);
+        }
+        for (Map.Entry<InvoiceLine, BigDecimal> e : ceded.entrySet()) {
+            InvoiceLine line = e.getKey();
+            // The line's own benefit: today the invoice charges per category (one rate for the category's cover).
+            String benefit = line.getBenefitCode() != null ? line.getBenefitCode()
+                    : line.getCategoryCode() != null ? line.getCategoryCode() : "GLA";
             write("PREMIUM", invoiceRef, schemeRef, line.getMemberKey(), benefit, treaty.getRef(), line.getPremium(),
-                    share, on);
+                    e.getValue(), share, on);
         }
     }
 
@@ -56,7 +74,8 @@ public class MemberCessions {
             return;
         }
         BigDecimal share = treaty.getCededPercent().divide(HUNDRED, 6, RoundingMode.HALF_UP);
-        write("CLAIM", claimRef, schemeRef, memberKey, benefit == null ? "GLA" : benefit, treaty.getRef(), gross, share, on);
+        write("CLAIM", claimRef, schemeRef, memberKey, benefit == null ? "GLA" : benefit, treaty.getRef(), gross,
+                gross.multiply(share).setScale(2, RoundingMode.HALF_UP), share, on);
     }
 
     @Transactional(readOnly = true)
@@ -88,7 +107,7 @@ public class MemberCessions {
     }
 
     private void write(String kind, String sourceRef, String schemeRef, String memberKey, String benefit, String treatyRef,
-            BigDecimal gross, BigDecimal share, LocalDate on) {
+            BigDecimal gross, BigDecimal ceded, BigDecimal share, LocalDate on) {
         boolean exists = !em.createQuery("select c.id from MemberCession c where c.sourceKind = :k and c.sourceRef = :s"
                         + " and c.memberKey = :m and c.benefitCode = :b", Long.class)
                 .setParameter("k", kind).setParameter("s", sourceRef).setParameter("m", memberKey)
@@ -97,14 +116,14 @@ public class MemberCessions {
             return;
         }
         MemberCession row = new MemberCession(schemeRef, memberKey, benefit, treatyRef, kind, sourceRef, Money.of(gross),
-                Money.of(gross.multiply(share)), share, on == null ? LocalDate.now() : on);
+                ceded, share, on == null ? LocalDate.now() : on);
         em.persist(row);
         em.flush();
         row.numbered();
     }
 
     /** One member's share of one premium invoice line or one paid group claim. */
-    @jakarta.persistence.Entity
+    @jakarta.persistence.Entity(name = "MemberCession")
     @jakarta.persistence.Table(name = "ri_member_cession")
     public static class MemberCession {
         @jakarta.persistence.Id

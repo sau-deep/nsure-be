@@ -109,6 +109,17 @@ class DistributionWorkflowApiTest {
                 .andExpect(status().isUnprocessableEntity());
         mockMvc.perform(post("/distribution/statements/" + statement + "/approve").with(signedIn("admin", "password")))
                 .andExpect(status().isOk());
+        // No bank account to pay into yet: the statement waits and nothing is batched.
+        mockMvc.perform(post("/distribution/payment-batches").with(signedIn("finance", "password")))
+                .andExpect(status().isUnprocessableEntity())
+                .andExpect(jsonPath("$.message").value(org.hamcrest.Matchers.containsString(statement)))
+                .andExpect(jsonPath("$.message").value(org.hamcrest.Matchers.containsString("bank account")));
+        String agreement = JsonPath.read(mockMvc.perform(json(post("/distribution/agreements"), "distribution",
+                        "{\"intermediaryRef\":\"" + agent + "\",\"clawbackMonths\":12,\"bankName\":\"FNBB\","
+                                + "\"bankAccount\":\"62001234567\",\"bankBranch\":\"Gaborone\"}"))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(), "$.ref");
+        mockMvc.perform(post("/distribution/agreements/" + agreement + "/activate").with(signedIn("admin", "password")))
+                .andExpect(status().isOk());
         String batch = mockMvc.perform(post("/distribution/payment-batches").with(signedIn("finance", "password")))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("PREPARED"))
