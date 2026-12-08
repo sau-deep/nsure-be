@@ -107,6 +107,15 @@ public class ApiExceptionHandler {
         return problem(HttpStatus.UNPROCESSABLE_ENTITY, ex.getMessage());
     }
 
+    /** NS-13: an account has used up its one-time-code attempts for now; 429 with Retry-After, like the address limit. */
+    @ExceptionHandler(com.nsure.security.otp.TooManyAttemptsException.class)
+    public ResponseEntity<ApiError> tooManyAttempts(com.nsure.security.otp.TooManyAttemptsException ex) {
+        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                .header(org.springframework.http.HttpHeaders.RETRY_AFTER, String.valueOf(ex.getRetryAfterSeconds()))
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(ApiError.of(429, ApiError.RATE_LIMITED, ex.getMessage(), List.of()));
+    }
+
     /** Someone else changed the record since the caller read it (NS-TXN-001): refresh and try again. */
     /** §10: a command that must carry If-Match or Idempotency-Key arrived without it. */
     @ExceptionHandler(PreconditionRequiredException.class)

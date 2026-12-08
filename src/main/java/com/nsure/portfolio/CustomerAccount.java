@@ -237,6 +237,30 @@ public class CustomerAccount {
         return duplicateReview;
     }
 
+    /** NS-14: who added the record (a staff username, or the customer's own login for self sign-up). */
+    @Column(name = "onboarded_by", length = 100)
+    private String onboardedBy;
+
+    public String getOnboardedBy() {
+        return onboardedBy;
+    }
+
+    public void setOnboardedBy(String onboardedBy) {
+        this.onboardedBy = onboardedBy;
+    }
+
+    /** NS-15: INVITED until the customer sets their own password from the invite, then ACTIVE; null with no login. */
+    @Column(name = "portal_access", length = 20)
+    private String portalAccess;
+
+    public String getPortalAccess() {
+        return portalAccess;
+    }
+
+    public void setPortalAccess(String portalAccess) {
+        this.portalAccess = portalAccess;
+    }
+
     public void setDuplicateReview(String duplicateReview) {
         this.duplicateReview = duplicateReview;
     }

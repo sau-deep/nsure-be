@@ -35,6 +35,14 @@ nsure:
   # NS-SH02-003: most release tests predate the Finance/Legal/Commercial sign-offs; GapClosureApiTest switches them on.
   product:
     release-signoffs: false
+  # NS-14: most tests verify KYC as the user who added the customer, with no evidence uploaded;
+  # OnboardingKycAuthApiTest switches both controls on (they are on by default).
+  kyc:
+    evidence-required: false
+    independent-verification: false
+  # NS-15: most tests sign in as customers whose password staff typed; OnboardingKycAuthApiTest uses the invitation.
+  portal:
+    staff-set-passwords: true
   # Most tests predate the mandatory §10 command contracts; ApiContractsTest switches them on.
   api:
     require-expected-version: false

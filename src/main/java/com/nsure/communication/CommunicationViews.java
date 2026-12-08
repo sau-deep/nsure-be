@@ -9,6 +9,17 @@ public final class CommunicationViews {
     private CommunicationViews() {
     }
 
+    private static final java.util.regex.Pattern ONE_TIME_TOKEN =
+            java.util.regex.Pattern.compile("(token=)[A-Za-z0-9_-]{16,}");
+
+    /**
+     * NS-15: a message body as staff may see it. A one-time link (a portal invite) is meant for the customer alone,
+     * so its token is never shown, here or in any other view of the message.
+     */
+    public static String withoutSecrets(String body) {
+        return body == null ? null : ONE_TIME_TOKEN.matcher(body).replaceAll("$1[hidden]");
+    }
+
     public record TemplateView(
             Long id,
             String code,
@@ -93,7 +104,7 @@ public final class CommunicationViews {
             return new MessageView(m.getId(), m.getRef(), blank(m.getEventId()), m.getEventType(),
                     blank(m.getBusinessRef()), blank(m.getCustomerRef()), blank(m.getRecipientName()), m.getChannel(),
                     mask(m.getContact()), blank(m.getTemplateCode()), m.getTemplateVersion(), blank(m.getSubject()),
-                    m.getBody(), m.getStatus(), m.getAttempts(), blank(m.getProviderMessageId()),
+                    withoutSecrets(m.getBody()), m.getStatus(), m.getAttempts(), blank(m.getProviderMessageId()),
                     blank(m.getLastError()), m.getCreatedBy(), time(m.getCreatedAt()), time(m.getUpdatedAt()),
                     time(m.getDeliveredAt()), time(m.getReadAt()), time(m.getAcceptedAt()), blank(m.getPurpose()),
                     blank(m.getRecipientRole()), blank(m.getRecipientBasis()), blank(m.getOwner()),

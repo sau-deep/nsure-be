@@ -25,9 +25,13 @@ import org.springframework.web.filter.OncePerRequestFilter;
 
 /**
  * Throttles the endpoints that guess passwords or send messages (NS-API-001: 429 for rate limit). Signing in is
- * limited per client address and username, so one person mistyping does not lock out a whole office; the sign-in
- * code check and the public sign-up and code-request endpoints are limited per address. Over the limit the answer is 429 with
- * {@code Retry-After}. Counts are kept in memory per installation (one backend per insurer).
+ * limited per client address and username, so one person mistyping does not lock out a whole office. The public
+ * sign-up and code-request endpoints are limited per address. Over the limit the answer is 429 with
+ * {@code Retry-After}.
+ *
+ * <p>NS-13: the sign-in code check is limited per account in {@code OneTimeCodes} (shared by every instance, through
+ * the database). Here it, and signing in, only have a per-address abuse ceiling, set high enough that an office of
+ * colleagues behind one address can all sign in. The per-address counts here are kept in memory per instance.
  */
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE + 1)
@@ -44,12 +48,18 @@ public class RateLimitFilter extends OncePerRequestFilter {
             @Value("${nsure.rate-limit.sign-in-per-15-minutes:20}") int signIn,
             @Value("${nsure.rate-limit.signup-code-per-15-minutes:10}") int signupCode,
             @Value("${nsure.rate-limit.signup-per-15-minutes:20}") int signup,
-            @Value("${nsure.rate-limit.sign-in-code-per-15-minutes:30}") int signInCode) {
+            @Value("${nsure.rate-limit.sign-in-per-address-per-15-minutes:300}") int signInPerAddress,
+            @Value("${nsure.rate-limit.sign-in-code-per-address-per-15-minutes:300}") int signInCodePerAddress) {
         this.mapper = mapper;
         Duration window = Duration.ofMinutes(15);
         this.rules = new Rule[] {
             new Rule("POST", "/auth/session", signIn, window, true),
-            new Rule("POST", "/auth/session/verify", signInCode, window, false),
+            // NS-13: abuse ceilings per address only; the real limits are per account.
+            new Rule("POST", "/auth/session", signInPerAddress, window, false),
+            new Rule("POST", "/auth/session/verify", signInCodePerAddress, window, false),
+            // NS-15: invitation links cannot be guessed (256 bits), but checking them is still limited per address.
+            new Rule("POST", "/public/portal-invite/check", signup, window, false),
+            new Rule("POST", "/public/portal-invite/accept", signup, window, false),
             new Rule("POST", "/public/signup/otp", signupCode, window, false),
             new Rule("POST", "/public/signup", signup, window, false),
         };
@@ -58,9 +68,8 @@ public class RateLimitFilter extends OncePerRequestFilter {
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
-        Rule rule = ruleFor(request);
-        if (rule != null) {
-            String key = rule.path() + "|" + request.getRemoteAddr() + (rule.perUser() ? "|" + username(request) : "");
+        for (Rule rule : rulesFor(request)) {
+            String key = rule.path() + "|" + request.getRemoteAddr() + (rule.perUser() ? "|" + username(request) : "|*");
             long retryAfter = take(key, rule);
             if (retryAfter > 0) {
                 response.setHeader(HttpHeaders.RETRY_AFTER, String.valueOf(retryAfter));
@@ -73,14 +82,16 @@ public class RateLimitFilter extends OncePerRequestFilter {
         chain.doFilter(request, response);
     }
 
-    private Rule ruleFor(HttpServletRequest request) {
+    /** Every rule for this request, the narrowest first. */
+    private java.util.List<Rule> rulesFor(HttpServletRequest request) {
         String path = request.getRequestURI().substring(request.getContextPath().length());
+        java.util.List<Rule> matching = new java.util.ArrayList<>(2);
         for (Rule rule : rules) {
-            if (rule.method().equalsIgnoreCase(request.getMethod()) && rule.path().equals(path)) {
-                return rule;
+            if (rule.limit() > 0 && rule.method().equalsIgnoreCase(request.getMethod()) && rule.path().equals(path)) {
+                matching.add(rule);
             }
         }
-        return null;
+        return matching;
     }
 
     /** Seconds until another attempt is allowed, or 0 when this one is within the limit (and counted). */

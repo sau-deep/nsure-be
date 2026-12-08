@@ -128,8 +128,8 @@ public class WorkQueueService {
             source("KYC_REVIEW", "customers", "select c.record_ref as ref, c.name as subject,"
                     + " coalesce(k.screening_status, 'NOT_SCREENED') as detail, coalesce((select max(d.uploaded_at) from"
                     + " pty_identity_document d where d.customer_ref = c.record_ref), k.screened_at) as opened,"
-                    + " c.kyc_status as status, c.record_ref as contract_ref from ins_customer c left join pty_kyc k on"
-                    + " k.customer_ref = c.record_ref where c.kyc_status = 'PENDING' and (k.screening_status is null or"
+                    + " c.kyc_status as status, c.record_ref as contract_ref, c.onboarded_by as maker from ins_customer c"
+                    + " left join pty_kyc k on k.customer_ref = c.record_ref where c.kyc_status = 'PENDING' and (k.screening_status is null or"
                     + " k.screening_status not in ('HIT', 'HIT_CONFIRMED')) and (k.id is not null or exists (select 1"
                     + " from pty_identity_document d2 where d2.customer_ref = c.record_ref))", List.of("KYC_CUSTOMER"),
                     Map.of("PENDING", "Check the evidence and screening, then verify or reject")),

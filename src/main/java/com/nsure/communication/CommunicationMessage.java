@@ -166,6 +166,12 @@ public class CommunicationMessage {
         this.body = cut(body == null ? "" : body, 2000);
     }
 
+    /** NS-15: replaces a body that carried a one-time link once the link is used, replaced or expired. */
+    void redactBody(String body) {
+        this.body = cut(body == null ? "" : body, 2000);
+        this.updatedAt = LocalDateTime.now();
+    }
+
     /** Who the message is for and why (NS-SH09B-007), and its purpose. */
     void recipient(String role, String basis, String purpose) {
         this.recipientRole = role;

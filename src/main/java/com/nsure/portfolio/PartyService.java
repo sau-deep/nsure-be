@@ -41,7 +41,10 @@ import org.springframework.transaction.annotation.Transactional;
  *   <li><b>KYC</b> (NS-SH01-004): screening by the (simulated) provider is CLEAR, HIT or PROVIDER_ERROR. A hit waits for
  *       an authorised review by someone other than who screened; a provider error is never clearance. A verification
  *       records its source and reference and expires after {@code nsure.kyc.review-years}; the periodic review is in
- *       the work queue before then.</li>
+ *       the work queue before then. NS-14: verification needs released identity evidence on file (the document used
+ *       is recorded), and the verifier must not be the person who added the customer or uploaded that evidence. The
+ *       only way past missing evidence is the break-glass {@code OVERRIDE_KYC_EVIDENCE} (an emergency grant) with a
+ *       written reason. Independence cannot be waived.</li>
  *   <li><b>Contacts</b> (NS-SH01-005): an address change applies at once (PartyUpdated); an email or phone change is
  *       proved with a one-time code sent to the new contact (ContactVerified) and applied only once someone other than
  *       the requester approves it.</li>
@@ -74,6 +77,12 @@ public class PartyService {
     private final double nameSimilarity;
     private final int reviewYears;
     private final ReferenceNumbers references;
+    /** NS-14: verification needs identity evidence on file (on by default; older tests switch it off). */
+    private final boolean evidenceRequired;
+    /** NS-14: the verifier is not who added the customer or uploaded the evidence (on by default). */
+    private final boolean independentVerification;
+    /** The identity documents that prove who a person is; an organisation may use any released document. */
+    static final Set<String> IDENTITY_EVIDENCE = Set.of("Omang", "Passport");
     /** Screening during a KYC decision is kept even when the decision is then refused (a hit or a provider error). */
     private final org.springframework.transaction.support.TransactionTemplate separately;
 
@@ -82,7 +91,11 @@ public class PartyService {
             org.springframework.transaction.PlatformTransactionManager transactions,
             ReferenceNumbers references,
             @Value("${nsure.party.match.name-similarity:0.9}") double nameSimilarity,
-            @Value("${nsure.kyc.review-years:5}") int reviewYears) {
+            @Value("${nsure.kyc.review-years:5}") int reviewYears,
+            @Value("${nsure.kyc.evidence-required:true}") boolean evidenceRequired,
+            @Value("${nsure.kyc.independent-verification:true}") boolean independentVerification) {
+        this.evidenceRequired = evidenceRequired;
+        this.independentVerification = independentVerification;
         this.separately = new org.springframework.transaction.support.TransactionTemplate(transactions);
         this.separately.setPropagationBehavior(
                 org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW);
@@ -423,10 +436,42 @@ public class PartyService {
     /**
      * Called by the KYC review before a customer is marked verified: screening must be clear (it is run now if it
      * never was, and again after a provider error); then the verification source, reference and expiry are recorded.
-     * Throws when the customer may not be verified yet.
+     * NS-14: the verifier must be independent of whoever added the customer or uploaded the evidence, and released
+     * identity evidence must be on file (the document used is recorded). Throws when the customer may not be verified
+     * yet.
      */
     @Transactional(propagation = Propagation.MANDATORY)
-    public void beforeVerified(CustomerAccount c, JsonNode body, String actor) {
+    public void beforeVerified(CustomerAccount c, JsonNode body, AppUser reviewer) {
+        String actor = reviewer.getUsername();
+        if (independentVerification && c.getOnboardedBy() != null && c.getOnboardedBy().equalsIgnoreCase(actor)) {
+            throw new ConflictException("You added " + c.getName() + ", so someone else must check the evidence and"
+                    + " verify their KYC.");
+        }
+        Map<String, Object> evidence = identityEvidence(c, body);
+        String exception = null;
+        if (evidence != null) {
+            String uploader = (String) evidence.get("uploaded_by");
+            if (independentVerification && uploader != null && uploader.equalsIgnoreCase(actor)) {
+                throw new ConflictException("You uploaded " + c.getName() + "'s " + evidence.get("document_type")
+                        + ", so someone else must check it and verify their KYC.");
+            }
+        } else if (evidenceRequired) {
+            exception = text(body, "evidenceException");
+            if (exception == null) {
+                throw new IllegalArgumentException("KYC needs identity evidence on file. Upload " + c.getName() + "'s "
+                        + ("ORGANISATION".equals(c.getPartyKind()) ? "registration document" : "Omang or passport")
+                        + " and have it released from quarantine, then verify.");
+            }
+            // The controlled exception: a break-glass grant (time-limited, reviewed afterwards) and a written reason.
+            if (!reviewer.hasPermissionTo("OVERRIDE_KYC_EVIDENCE")) {
+                throw new com.nsure.security.exception.NoAuthorizationException("Verifying KYC without identity"
+                        + " evidence needs emergency access (OVERRIDE_KYC_EVIDENCE).");
+            }
+            if (exception.length() < 20 || exception.length() > 500) {
+                throw new IllegalArgumentException("Give a reason of 20 to 500 characters for verifying without"
+                        + " identity evidence.");
+            }
+        }
         Map<String, Object> k = kycRow(c.getRef());
         String status = k == null ? null : (String) k.get("screening_status");
         if (status == null || "PROVIDER_ERROR".equals(status) || "NOT_SCREENED".equals(status)) {
@@ -448,16 +493,60 @@ public class PartyService {
             throw new IllegalArgumentException("Verification source must be one of " + String.join(", ", SOURCES) + ".");
         }
         String reference = text(body, "sourceReference");
-        if (reference == null) {
+        if (reference == null && evidence != null) {
+            reference = "Identity evidence on file: " + evidence.get("document_type") + " " + evidence.get("file_name");
+        } else if (reference == null && !evidenceRequired) {
             List<String> docs = jdbc.queryForList("select concat(document_type, concat(' ', file_name)) from"
                     + " pty_identity_document where customer_ref = ? order by id desc", String.class, c.getRef());
             reference = docs.isEmpty() ? null : "Identity evidence on file: " + docs.get(0);
+        } else if (reference == null) {
+            reference = "Verified without identity evidence (emergency access)";
         }
+        Long evidenceId = evidence == null ? null : ((Number) evidence.get("id")).longValue();
+        String evidenceHash = evidence == null ? null : (String) evidence.get("sha256");
         LocalDate expires = com.nsure.common.BusinessTime.today().plusYears(reviewYears);
         jdbc.update("update pty_kyc set verification_source = ?, verification_reference = ?, verified_by = ?,"
-                + " verified_at = ?, expires_on = ?, review_due_at = ?, updated_at = ? where customer_ref = ?", source,
+                + " verified_at = ?, expires_on = ?, review_due_at = ?, evidence_document_id = ?, evidence_sha256 = ?,"
+                + " onboarded_by = ?, evidence_exception = ?, updated_at = ? where customer_ref = ?", source,
                 cut(reference, 100), actor, LocalDateTime.now(), expires, expires.minusDays(30).atStartOfDay(),
-                LocalDateTime.now(), c.getRef());
+                evidenceId, evidenceHash, c.getOnboardedBy(), exception, LocalDateTime.now(), c.getRef());
+        if (exception != null) {
+            audit.record(actor, "KYC verified without identity evidence", "Customer", c.getRef(), exception);
+        }
+    }
+
+    /**
+     * NS-14: the released identity document a verification relies on: the one named in {@code evidenceDocumentId},
+     * or else the customer's latest current Omang or passport (any current document for an organisation). Null when
+     * there is none. A named document must be the customer's, current and released.
+     */
+    private Map<String, Object> identityEvidence(CustomerAccount c, JsonNode body) {
+        JsonNode named = body == null ? null : body.get("evidenceDocumentId");
+        List<Map<String, Object>> docs = jdbc.queryForList("select id, document_type, file_name, sha256, uploaded_by"
+                + " from pty_identity_document where customer_ref = ? and status = ? order by id desc", c.getRef(),
+                DocumentCustody.CURRENT);
+        boolean organisation = "ORGANISATION".equals(c.getPartyKind());
+        for (Map<String, Object> raw : docs) {
+            Map<String, Object> doc = new LinkedHashMap<>();
+            raw.forEach((key, value) -> doc.put(key.toLowerCase(Locale.ROOT), value));
+            long id = ((Number) doc.get("id")).longValue();
+            if (named != null && !named.isNull()) {
+                if (named.asLong() == id) {
+                    if (!organisation && !IDENTITY_EVIDENCE.contains((String) doc.get("document_type"))) {
+                        throw new IllegalArgumentException(doc.get("document_type") + " does not prove who "
+                                + c.getName() + " is: use their Omang or passport.");
+                    }
+                    return doc;
+                }
+            } else if (organisation || IDENTITY_EVIDENCE.contains((String) doc.get("document_type"))) {
+                return doc;
+            }
+        }
+        if (named != null && !named.isNull()) {
+            throw new IllegalArgumentException("Document " + named.asText() + " is not a current, released identity"
+                    + " document of " + c.getName() + ".");
+        }
+        return null;
     }
 
     private String screenNow(CustomerAccount c, String actor) {
@@ -549,6 +638,21 @@ public class PartyService {
         out.put("expired", expiry != null && com.nsure.common.BusinessTime.today().isAfter(expiry));
         out.put("documents", jdbc.queryForList("select id, document_type, file_name, uploaded_at from"
                 + " pty_identity_document where customer_ref = ? order by id", c.getRef()).size());
+        // NS-14: what a verification needs, so the screen can say what the record is waiting for.
+        Map<String, Object> evidence = identityEvidence(c, null);
+        out.put("onboardedBy", blank(c.getOnboardedBy()));
+        out.put("identityEvidenceOnFile", evidence != null);
+        out.put("identityEvidence", evidence == null ? "" : evidence.get("document_type") + " " + evidence.get("file_name"));
+        out.put("identityEvidenceUploadedBy", evidence == null ? "" : blank((String) evidence.get("uploaded_by")));
+        out.put("evidenceRequired", evidenceRequired);
+        out.put("independentVerification", independentVerification);
+        Object evidenceId = k == null ? null : k.get("evidence_document_id");
+        out.put("evidenceDocumentId", evidenceId == null ? "" : String.valueOf(evidenceId));
+        out.put("evidenceException", k == null ? "" : blank((String) k.get("evidence_exception")));
+        String waitingFor = !"PENDING".equals(c.getKycStatus()) ? ""
+                : evidenceRequired && evidence == null ? "EVIDENCE"
+                : "INDEPENDENT_REVIEW";
+        out.put("waitingFor", waitingFor);
         out.put("verificationSources", SOURCES.stream().sorted().toList());
         return out;
     }

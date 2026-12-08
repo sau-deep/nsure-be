@@ -310,12 +310,31 @@ public class PortfolioService {
     @org.springframework.beans.factory.annotation.Autowired
     private PortfolioScope portfolioScope;
 
+    /** NS-15: portal invitations, so staff never choose a customer's password. */
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.nsure.security.invite.PortalInviteService portalInvites;
+
+    /**
+     * NS-15: whether staff may still type a customer's portal password. Off by default: the customer is sent an
+     * invitation and chooses their own. Only older tests switch it on.
+     */
+    @org.springframework.beans.factory.annotation.Value("${nsure.portal.staff-set-passwords:false}")
+    private boolean staffSetPasswords;
+
     @Transactional
     public PortfolioViews.CustomerView createCustomer(JsonNode body) {
         AppUser staff = security.authenticatedUser();
         staff.validateHasPermissionTo("CREATE_CUSTOMER");
-        return customer(newCustomer(body, staff.getUsername()));
+        CustomerAccount row = newCustomer(body, staff.getUsername());
+        PortfolioViews.CustomerView view = customer(row);
+        if (INVITED_LOGIN.equals(row.getPortalAccess())) {
+            return view.withInvite(portalInvites.issue(row, staff.getUsername()));
+        }
+        return view;
     }
+
+    /** Marks a login created for an invitation until {@link #createCustomer} sends it. */
+    private static final String INVITED_LOGIN = com.nsure.security.invite.PortalInviteService.INVITED;
 
     /**
      * A new customer record. Staff (actor given) may keep a record whose identity number another customer holds
@@ -377,9 +396,23 @@ public class PortfolioService {
         row.setColor("green");
         row.setDisplayOrder(0);
         String username = optional(body, "username");
+        String password = optional(body, "password");
         if (username != null && !username.isBlank()) {
-            row.setLoginUsername(createCustomerLogin(username, optional(body, "password")));
+            if (staffActor == null || (staffSetPasswords && password != null && !password.isBlank())) {
+                // Self sign-up: the customer chose this password themselves.
+                row.setLoginUsername(createCustomerLogin(username, password));
+                row.setPortalAccess(com.nsure.security.invite.PortalInviteService.ACTIVE);
+            } else if (password != null && !password.isBlank()) {
+                throw new IllegalArgumentException("Staff do not choose a customer's password. Leave it out: the"
+                        + " customer is sent an invitation to choose their own.");
+            } else {
+                // NS-15: the login stays switched off until the customer sets their password from the invitation.
+                row.setLoginUsername(portalInvites.createInvitedLogin(username));
+                row.setPortalAccess(INVITED_LOGIN);
+            }
         }
+        // NS-14: who added the record, so someone else verifies their KYC.
+        row.setOnboardedBy(staffActor == null ? row.getLoginUsername() : staffActor);
         em.persist(row);
         parties.created(row, staffActor == null ? row.getLoginUsername() : staffActor,
                 staffActor == null ? "SELF_SIGNUP" : "STAFF");
@@ -1870,7 +1903,7 @@ public class PortfolioService {
         String previous = blank(row.getKycStatus());
         if ("VERIFIED".equals(decision)) {
             // NS-SH01-004: screening must be clear (never a provider failure), and the source and expiry are recorded.
-            partyService.beforeVerified(row, body, reviewer.getUsername());
+            partyService.beforeVerified(row, body, reviewer);
         }
         row.setKycStatus(decision);
         row.setStatus("VERIFIED".equals(decision) ? "Verified" : "KYC failed");
@@ -2351,7 +2384,11 @@ public class PortfolioService {
                 blank(row.getEddRejectionReason()),
                 blank(row.getDuplicateReview()),
                 row.getPartyKind(),
-                row.getRowVersion());
+                row.getRowVersion(),
+                blank(row.getOnboardedBy()),
+                row.getPortalAccess() != null ? row.getPortalAccess()
+                        : row.getLoginUsername() == null ? "" : com.nsure.security.invite.PortalInviteService.ACTIVE,
+                null);
     }
 
     /**

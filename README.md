@@ -33,7 +33,7 @@ How a request is decided:
 | Super Admin | every code as an explicit grant, except break-glass codes and reviewing emergency access | `admin`, `secadmin` |
 | Product Configurator | product.read/write/activate/delete, tier.write, rate.read/write | `configurator` |
 | Actuary | dashboard, claim/policy/payment read, product.read/write, rate.read/write/**publish**, controls.read | `actuary` |
-| Onboarding Specialist | customer.read/write (KYC, EDD) | `onboarding` |
+| Onboarding Specialist | customer.read/write (KYC, EDD) | `onboarding`, `onboarding2` |
 | Claims Assessor | dashboard, claim.read/create/assess/approve/reject, policy/payment read, controls.read | `assessor`, `assessor2` |
 | Customer Support Representative | dashboard, claim.read/create, policy.read/create/write, payment.read, customer.read (+ service desk, communications) | `support` |
 | Compliance & Auditor | read-only: dashboard, claims, policies, payments, customers, audit, rates, controls, reports, finance + finance.export | `compliance` |
@@ -64,6 +64,12 @@ included; using one needs a written reason that is recorded.
   provider); **without one, sign-up and staff/partner sign-in are refused**, never answered with the fixed code. No
   provider ships yet, and staff accounts hold no phone or e-mail, so a `prod` installation cannot sign staff in until
   both exist.
+- NS-13: limits are **per account**, counted in the database (`sec_attempt_counter`) so every backend instance shares
+  them: `nsure.one-time-codes.account-failures-per-15-minutes` (10) wrong codes across all of an account's challenges,
+  and `account-requests-per-15-minutes` (20) codes requested. A new code cancels the account's earlier open one. Per
+  client address there is only an abuse ceiling (`nsure.rate-limit.sign-in-per-address-per-15-minutes` and
+  `sign-in-code-per-address-per-15-minutes`, 300 each), so colleagues behind one office address are not locked out.
+  Over a limit the answer is 429 with `Retry-After`, worded the same whatever the account.
 
 ### Emergency access (NS-SH11-003)
 
@@ -514,7 +520,18 @@ Values marked as demo defaults are starting points for the insurer's decisions, 
   `customer_ref` table and the merged reference resolves to the survivor. KYC verification first screens the customer
   with the **simulated** watchlist (`pty_watchlist`, demo rows): a hit needs an EDD review by someone other than the
   screener, a provider error is never clearance; source, reference and expiry (`nsure.kyc.review-years` 5) are kept and
-  the periodic review is queued. Email/phone changes need a one-time code on the new contact and a second person;
+  the periodic review is queued. NS-14: verifying needs a released Omang or passport on file (the document and
+  its hash are recorded with the maker and verifier), and the verifier must be neither who added the customer
+  (`ins_customer.onboarded_by`) nor who uploaded the evidence. Missing evidence is passed only with the break-glass
+  `OVERRIDE_KYC_EVIDENCE` and a written reason; independence is never waived. `nsure.kyc.evidence-required` and
+  `nsure.kyc.independent-verification` (both on) exist so older tests can switch them off.
+  NS-15: staff never type a customer's portal password. Add customer with a username creates the login switched off
+  and queues a single-use invitation (`sec_portal_invite`, token kept only as a SHA-256 hash, `nsure.portal.invite-ttl-hours`
+  72) through the message queue; the customer chooses their password at `/#/activate?token=…`
+  (`POST /public/portal-invite/check|accept`). `POST /portfolio/customers/{ref}/portal-invite` sends a new one and revokes
+  the old; staff views hide the token, and a used, replaced or expired link is removed from the message log
+  (`nsure.portal.invite-cleanup-cron`). Only dev/demo installations also show the link on screen.
+  Email/phone changes need a one-time code on the new contact and a second person;
   addresses, alternative identifiers, dated relationships and delegations (an expired delegation gives no portal
   access). `/portfolio/customers/{ref}/view` is the permission-filtered customer view. Events add PartyUpdated and
   ContactVerified.

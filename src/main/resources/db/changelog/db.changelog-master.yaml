@@ -572,3 +572,6 @@ databaseChangeLog:
   - include:
       file: changes/258-endorsement-restore.yaml
       relativeToChangelogFile: true
+  - include:
+      file: changes/259-onboarding-kyc-auth.yaml
+      relativeToChangelogFile: true

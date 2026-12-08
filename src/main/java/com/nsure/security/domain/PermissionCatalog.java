@@ -93,6 +93,8 @@ public enum PermissionCatalog {
     UPDATE_CUSTOMER("customer.write"),
     KYC_CUSTOMER("customer.write"),
     EDD_CUSTOMER("customer.write"),
+    // NS-14 break-glass: verify KYC with no identity evidence on file, with a written reason (emergency grant only).
+    OVERRIDE_KYC_EVIDENCE(null),
     // SH01 data steward: approves a merge someone else asked for.
     APPROVE_PARTY_MERGE(null),
     DELETE_CUSTOMER(null),
@@ -166,7 +168,8 @@ public enum PermissionCatalog {
 
     /** Break-glass codes: granted to no role by default (spec 12 C-9, C-10; 11 §6.1). */
     public static final Set<String> BREAK_GLASS = Set.of(
-            UPDATE_CONTROL.name(), OVERRIDE_CLAIM_FOUR_EYES.name(), PUBLISH_OWN_RATE_TABLE.name());
+            UPDATE_CONTROL.name(), OVERRIDE_CLAIM_FOUR_EYES.name(), PUBLISH_OWN_RATE_TABLE.name(),
+            OVERRIDE_KYC_EVIDENCE.name());
 
     private final String capability;
 

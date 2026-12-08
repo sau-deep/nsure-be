@@ -32,6 +32,12 @@ import org.springframework.transaction.annotation.Transactional;
  *   <li><b>everywhere else</b>: a random code, sent through the configured {@link OneTimeCodeSender}. It is never the
  *       demo code. With no provider, or nobody to send to, the step is refused: the demo code is never accepted.</li>
  * </ul>
+ *
+ * <p>NS-13: besides each challenge's own attempt limit, an account (the username signing in, or the phone a sign-up
+ * code goes to) may request {@code nsure.one-time-codes.account-requests-per-15-minutes} codes and answer
+ * {@code nsure.one-time-codes.account-failures-per-15-minutes} wrongly in 15 minutes. These are counted in the
+ * database for every backend instance ({@link AttemptCounters}). A new code cancels the account's earlier open code
+ * for the same purpose. Colleagues behind one office address therefore never lock each other out.
  */
 @Service
 public class OneTimeCodes {
@@ -69,12 +75,24 @@ public class OneTimeCodes {
     private final boolean demoCode;
     private final Duration ttl;
     private final int maxAttempts;
+    private final AttemptCounters counters;
+    private final int accountFailures;
+    private final int accountRequests;
     private final SecureRandom random = new SecureRandom();
 
+    /** The window both per-account limits count over. */
+    static final Duration ACCOUNT_WINDOW = Duration.ofMinutes(15);
+
     public OneTimeCodes(EntityManager em, ObjectProvider<OneTimeCodeSender> senders, Environment environment,
+            AttemptCounters counters,
             @Value("${nsure.one-time-codes.ttl-minutes:5}") long ttlMinutes,
-            @Value("${nsure.one-time-codes.max-attempts:5}") int maxAttempts) {
+            @Value("${nsure.one-time-codes.max-attempts:5}") int maxAttempts,
+            @Value("${nsure.one-time-codes.account-failures-per-15-minutes:10}") int accountFailures,
+            @Value("${nsure.one-time-codes.account-requests-per-15-minutes:20}") int accountRequests) {
         this.em = em;
+        this.counters = counters;
+        this.accountFailures = accountFailures;
+        this.accountRequests = accountRequests;
         this.senders = senders;
         this.demoCode = environment.acceptsProfiles(DEMO_CODE_PROFILES);
         this.ttl = Duration.ofMinutes(ttlMinutes);
@@ -97,8 +115,14 @@ public class OneTimeCodes {
      * Opens a challenge for {@code subject} and delivers its code to {@code destination} (ignored in a demo
      * installation). Throws {@link CodeDeliveryUnavailableException} when the code cannot be delivered.
      */
-    @Transactional
+    @Transactional(noRollbackFor = TooManyAttemptsException.class)
     public Issued issue(Purpose purpose, String subject, String destination) {
+        // NS-13: code requests are counted per account, whatever address they come from (each one sends a message).
+        AttemptCounter requests = counters.lock(AttemptCounters.key("issue", purpose.name(), subject), ACCOUNT_WINDOW);
+        if (accountRequests > 0 && requests.getAttempts() >= accountRequests) {
+            throw new TooManyAttemptsException(requests.secondsLeft(ACCOUNT_WINDOW, LocalDateTime.now()));
+        }
+        requests.count(LocalDateTime.now());
         String code;
         if (demoCode) {
             code = DEMO_CODE;
@@ -127,6 +151,14 @@ public class OneTimeCodes {
         em.createQuery("delete from OneTimeCode o where o.expiresAt < :cutoff")
                 .setParameter("cutoff", now.minusDays(1))
                 .executeUpdate();
+        counters.forgetQuiet();
+        // NS-13: a new code replaces the account's earlier open code for the same purpose.
+        em.createQuery("update OneTimeCode o set o.usedAt = :now where o.purpose = :purpose and o.subject = :subject"
+                        + " and o.usedAt is null")
+                .setParameter("now", now)
+                .setParameter("purpose", purpose.name())
+                .setParameter("subject", subject)
+                .executeUpdate();
         String challenge = token();
         LocalDateTime expires = now.plus(ttl);
         em.persist(new OneTimeCode(purpose.name(), sha256(challenge), subject, codeHash(challenge, code), now, expires,
@@ -141,7 +173,8 @@ public class OneTimeCodes {
      * <p>Runs in its own transaction, so a wrong answer is counted even though the caller's request fails; the last
      * allowed wrong answer cancels the code.
      */
-    @Transactional(propagation = Propagation.REQUIRES_NEW, noRollbackFor = InvalidCodeException.class)
+    @Transactional(propagation = Propagation.REQUIRES_NEW,
+            noRollbackFor = {InvalidCodeException.class, TooManyAttemptsException.class})
     public String verify(Purpose purpose, String challenge, String code, String expectedSubject) {
         if (challenge == null || challenge.isBlank() || challenge.length() > 200) {
             throw new InvalidCodeException(GONE);
@@ -159,16 +192,25 @@ public class OneTimeCodes {
         if (expectedSubject != null && !expectedSubject.equals(row.getSubject())) {
             throw new InvalidCodeException("This code was sent for different details. Request a new code.");
         }
+        // NS-13: wrong answers are counted per account across all its challenges, under a row lock, so the limit holds
+        // however many codes are requested and however many instances answer.
+        AttemptCounter failures = counters.lock(AttemptCounters.key("verify", purpose.name(), row.getSubject()),
+                ACCOUNT_WINDOW);
+        if (accountFailures > 0 && failures.getAttempts() >= accountFailures) {
+            throw new TooManyAttemptsException(failures.secondsLeft(ACCOUNT_WINDOW, now));
+        }
         String answer = code == null ? "" : code.replaceAll("\\s", "");
         if (!MessageDigest.isEqual(codeHash(challenge.trim(), answer).getBytes(StandardCharsets.UTF_8),
                 row.getCodeHash().getBytes(StandardCharsets.UTF_8))) {
             row.failedAttempt(now);
+            failures.count(now);
             int left = row.getMaxAttempts() - row.getAttempts();
             throw new InvalidCodeException(left > 0
                     ? "That code is not right. You have " + left + " attempt(s) left."
                     : "That code is not right, and it has been cancelled after too many attempts. Request a new code.");
         }
         row.use(now);
+        failures.clear(now);
         return row.getSubject();
     }
 

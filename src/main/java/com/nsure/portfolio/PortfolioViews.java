@@ -33,8 +33,21 @@ public final class PortfolioViews {
             // PERSON or ORGANISATION (NS-SH01-001).
             String partyKind,
             // Row version: send it back as If-Match with a KYC or EDD decision (NS-TXN-001).
-            long version
+            long version,
+            // NS-14: who added the record; someone else verifies their KYC.
+            String onboardedBy,
+            // NS-15: "" (no login), INVITED (waiting for the customer to choose a password) or ACTIVE.
+            String portalAccess,
+            // NS-15: the invitation just sent, on the answer to Add customer only; never the link outside a demo.
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+            com.nsure.security.invite.PortalInviteService.InviteView portalInvite
     ) {
+
+        public CustomerView withInvite(com.nsure.security.invite.PortalInviteService.InviteView invite) {
+            return new CustomerView(id, name, email, phone, product, policies, status, color, kycStatus, loginUsername,
+                    poiType, poiNumber, dateOfBirth, eddStatus, tiers, kycRejectionReason, eddRejectionReason,
+                    duplicateReview, partyKind, version, onboardedBy, portalAccess, invite);
+        }
     }
 
     /** One policy's tier, newest first, for the customer directory Tier column. */

@@ -1040,7 +1040,8 @@ public class CommunicationService {
                 .setParameter("ref", customer.getRef()).setParameter("customer", CUSTOMER).getResultList()) {
             String caseRef = m.getBusinessRef() != null && m.getBusinessRef().startsWith("SR-") ? m.getBusinessRef() : "";
             items.add(new CommunicationViews.ConversationItem("OUT", CommunicationViews.time(m.getCreatedAt()),
-                    m.getChannel(), m.getRef(), CommunicationViews.blank(m.getSubject()), m.getBody(), m.getStatus(),
+                    m.getChannel(), m.getRef(), CommunicationViews.blank(m.getSubject()),
+                    CommunicationViews.withoutSecrets(m.getBody()), m.getStatus(),
                     caseRef, m.getCreatedBy()));
         }
         for (InboundCorrespondence i : em.createQuery("select i from InboundCorrespondence i where i.customerRef = :ref"
@@ -1240,6 +1241,62 @@ public class CommunicationService {
                 .setParameter("ref", customerRef)
                 .setParameter("channel", channel)
                 .getResultStream().findFirst().orElse(null);
+    }
+
+    /** Where an account message went: the message, its status, the masked contact and the reason it was held. */
+    public record AccountMessage(String messageRef, String channel, String status, String sentTo, String reason) {
+    }
+
+    /**
+     * NS-15: queues a portal invitation for the customer through the normal send queue (so delivery is retried and
+     * traced like any other message): by Email, or by SMS when there is no usable email address. It is an account
+     * message, so purpose opt-outs do not stop it; a channel opt-out does. Staff never see the link: every view of the
+     * body hides its token ({@link CommunicationViews#withoutSecrets}), and {@link #redactAccountMessage} removes it
+     * once the invite is used, replaced or expired.
+     */
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+    public AccountMessage queueAccountInvite(CustomerAccount customer, String username, String link,
+            java.time.LocalDateTime expiresAt, String actor) {
+        String channel = EMAIL;
+        DeliveryRules.Route route = rules.route(customer, EMAIL);
+        if (route.reason() != null) {
+            DeliveryRules.Route sms = rules.route(customer, SMS);
+            if (sms.reason() == null) {
+                channel = SMS;
+                route = sms;
+            }
+        }
+        String until = expiresAt.withSecond(0).withNano(0).toString().replace('T', ' ');
+        String subject = "Set up your customer portal account";
+        String content = "Hello " + customer.getName() + ", your customer portal account is ready. Your username is "
+                + username + ". Choose your own password here: " + link + " . The link works once and expires on "
+                + until + ". Nobody from our team will ask you for it. If you did not expect this message, ignore it.";
+        CommunicationMessage message = new CommunicationMessage("invite:" + UUID.randomUUID(), null, "PortalInvite",
+                customer.getRef(), customer.getRef(), customer.getName(), channel, actor);
+        message.content(null, null, SMS.equals(channel) ? null : subject, content);
+        message.recipient(CUSTOMER, "Customer " + customer.getRef() + ": portal sign-in invitation for " + username,
+                MessagePurposes.SERVICE_UPDATE);
+        if (route.reason() == null) {
+            message.queue(route.contact());
+        } else {
+            message.suppress(route.contact(), route.reason());
+        }
+        save(message);
+        trail.requested(message, actor, null);
+        return new AccountMessage(message.getRef(), channel, message.getStatus(),
+                CommunicationViews.mask(message.getContact()), route.reason());
+    }
+
+    /** NS-15: takes the one-time link out of an account message once it can no longer be used. */
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+    public void redactAccountMessage(String messageRef, String why) {
+        if (messageRef == null) {
+            return;
+        }
+        em.createQuery("select m from CommunicationMessage m where m.ref = :ref", CommunicationMessage.class)
+                .setParameter("ref", messageRef).getResultStream().findFirst()
+                .ifPresent(m -> m.redactBody(CommunicationViews.withoutSecrets(m.getBody())
+                        .replace("token=[hidden]", "token=[removed: " + why + "]")));
     }
 
     private CustomerAccount customerByRef(String ref) {

@@ -54,6 +54,9 @@ public final class ApiAccessRules {
             // NS-SH11-001 customer account recovery with a code to the registered mobile (work package e).
             rule(POST, "/public/password-reset/otp", publicAccess()),
             rule(POST, "/public/password-reset", publicAccess()),
+            // NS-15: the customer chooses their own portal password with the single-use invitation link.
+            rule(POST, "/public/portal-invite/check", publicAccess()),
+            rule(POST, "/public/portal-invite/accept", publicAccess()),
             // Payment settlement triggers (spec 13 §6): each only names a transaction to verify server-side, never a
             // verdict. The simulator stands in for the provider's hosted page until DPO credentials exist.
             rule(GET, "/payment/return", publicAccess()),
@@ -145,6 +148,9 @@ public final class ApiAccessRules {
             rule(GET, "/portfolio/parties/resolve/*", anyOf("READ_CUSTOMER")),
             rule(GET, "/portfolio/customers/*/view", anyOf("READ_CUSTOMER")),
             rule(GET, "/portfolio/customers/*/kyc-record", anyOf("READ_CUSTOMER")),
+            // NS-15: (re)send the portal invitation; the invite history never carries a token.
+            rule(POST, "/portfolio/customers/*/portal-invite", anyOf("CREATE_CUSTOMER", "UPDATE_CUSTOMER")),
+            rule(GET, "/portfolio/customers/*/portal-invites", anyOf("READ_CUSTOMER")),
             rule(POST, "/portfolio/customers/*/screening", anyOf("KYC_CUSTOMER")),
             rule(POST, "/portfolio/customers/*/screening/review", anyOf("EDD_CUSTOMER")),
             rule(GET, "/portfolio/customers/*/contacts", anyOf("READ_CUSTOMER")),

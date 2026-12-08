@@ -65,7 +65,19 @@ public class AccountRecoveryService {
             }
             return out;
         }
-        OneTimeCodes.Issued issued = codes.issue(OneTimeCodes.Purpose.ACCOUNT_RECOVERY, login, phone);
+        OneTimeCodes.Issued issued;
+        try {
+            issued = codes.issue(OneTimeCodes.Purpose.ACCOUNT_RECOVERY, login, phone);
+        } catch (com.nsure.security.otp.TooManyAttemptsException ex) {
+            // NS-13: an account over its code limit gets the same answer as an unknown one, so a 429 never tells
+            // anyone that the account exists. Nothing is sent.
+            out.put("challenge", java.util.UUID.randomUUID().toString().replace("-", ""));
+            out.put("expiresAt", String.valueOf(java.time.LocalDateTime.now().plusMinutes(5)));
+            if (codes.demoCodeAccepted()) {
+                out.put("demoCode", OneTimeCodes.DEMO_CODE);
+            }
+            return out;
+        }
         out.put("challenge", issued.challenge());
         out.put("expiresAt", String.valueOf(issued.expiresAt()));
         if (issued.demoCode() != null) {
