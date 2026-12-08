@@ -59,10 +59,14 @@ class ApiAccessIntegrationTest {
         assertThat(superAdmin).isNotNull();
         // Every code as an explicit grant except the break-glass ones, which no role holds (spec 12 C-9, C-10) and come
         // only through time-limited emergency access, and reviewing that access, which stays with Compliance
-        // (Nsure Life NS-SH11-003). There is no wildcard code.
+        // (Nsure Life NS-SH11-003), and the segregated function codes (NS-03: release sign-offs and approving a
+        // sign-off requirement change belong to their own roles). There is no wildcard code.
         assertThat(superAdmin.get("permissions").size())
-                .isEqualTo(permissions.size() - com.nsure.security.domain.PermissionCatalog.BREAK_GLASS.size() - 1);
+                .isEqualTo(permissions.size() - com.nsure.security.domain.PermissionCatalog.BREAK_GLASS.size() - 1
+                        - com.nsure.security.domain.PermissionCatalog.SEGREGATED.size());
         assertThat(superAdmin.get("permissions").toString()).doesNotContain("REVIEW_EMERGENCY_ACCESS", "ALL_FUNCTIONS");
+        assertThat(superAdmin.get("permissions").toString())
+                .doesNotContain("SIGN_OFF_FINANCE", "SIGN_OFF_LEGAL", "SIGN_OFF_COMMERCIAL", "APPROVE_SIGNOFF_POLICY");
         assertThat(superAdmin.get("permissions").toString()).doesNotContain("OVERRIDE_CLAIM_FOUR_EYES");
     }
 

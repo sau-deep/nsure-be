@@ -1,0 +1,152 @@
+databaseChangeLog:
+  # NS-03 (UI test report 2026-12-07): one Super Admin approved CFG-005 and gave all three Finance, Legal and
+  # Commercial sign-offs. A sign-off now belongs to an immutable release revision opened when the release is approved
+  # (its frozen manifest checksum, maker and approver, all by user id). Each function decides once per revision
+  # (unique revision/function), each by a different person who is neither the maker nor the approver. A material
+  # change, a rejection or a new approval closes the revision, so its sign-offs no longer count.
+  - changeSet:
+      id: 260-release-revisions
+      author: nsure
+      changes:
+        - createTable:
+            tableName: prod_release_revision
+            columns:
+              - column: {name: id, type: bigint, autoIncrement: true, constraints: {primaryKey: true, nullable: false, primaryKeyName: pk_prod_release_revision}}
+              - column: {name: config_ref, type: varchar(20), constraints: {nullable: false}}
+              - column: {name: version_no, type: int, constraints: {nullable: false}}
+              - column: {name: manifest_checksum, type: varchar(64), constraints: {nullable: false}}
+              - column: {name: required_functions, type: varchar(200), constraints: {nullable: false}}
+              - column: {name: policy_id, type: bigint}
+              - column: {name: maker_username, type: varchar(100)}
+              - column: {name: maker_id, type: bigint}
+              - column: {name: approved_by, type: varchar(100), constraints: {nullable: false}}
+              - column: {name: approved_by_id, type: bigint}
+              - column: {name: approved_at, type: timestamp(6), constraints: {nullable: false}}
+              - column: {name: status, type: varchar(20), constraints: {nullable: false}}
+              - column: {name: closed_by, type: varchar(100)}
+              - column: {name: closed_at, type: timestamp(6)}
+              - column: {name: closed_reason, type: varchar(500)}
+              - column: {name: lock_version, type: int, defaultValueNumeric: 0, constraints: {nullable: false}}
+        - createIndex:
+            tableName: prod_release_revision
+            indexName: ix_prod_release_revision_ref
+            columns:
+              - column: {name: config_ref}
+              - column: {name: status}
+        - addColumn:
+            tableName: prod_release_signoff
+            columns:
+              - column: {name: revision_id, type: bigint}
+              - column: {name: signed_by_id, type: bigint}
+              - column: {name: decision, type: varchar(10), defaultValue: APPROVED, constraints: {nullable: false}}
+        - addUniqueConstraint:
+            tableName: prod_release_signoff
+            columnNames: revision_id, function_code
+            constraintName: uk_prod_release_signoff_revision
+        - sql:
+            comment: Releases already approved get an open revision; their earlier sign-offs (no revision) no longer count.
+            sql: |
+              INSERT INTO prod_release_revision (config_ref, version_no, manifest_checksum, required_functions, approved_by,
+                  approved_by_id, approved_at, status, lock_version)
+              SELECT c.record_ref, c.version_no, c.manifest_checksum, 'FINANCE,LEGAL,COMMERCIAL', c.approved_by,
+                  (SELECT u.id FROM app_user u WHERE LOWER(u.username) = LOWER(c.approved_by)),
+                  COALESCE(c.approved_at, CURRENT_TIMESTAMP), 'OPEN', 0
+              FROM ins_product_config c
+              WHERE c.status = 'Approved' AND c.manifest_checksum IS NOT NULL AND c.approved_by IS NOT NULL;
+  # Which functions must sign off, by product or by domain (risk class), with the strict default of all three.
+  # Changes are versioned proposals that someone other than the proposer approves; the separation rules themselves
+  # (distinct signers, never the maker or the approver) are not settings and cannot be switched off here.
+  - changeSet:
+      id: 260-signoff-policy
+      author: nsure
+      changes:
+        - createTable:
+            tableName: prod_signoff_policy
+            columns:
+              - column: {name: id, type: bigint, autoIncrement: true, constraints: {primaryKey: true, nullable: false, primaryKeyName: pk_prod_signoff_policy}}
+              - column: {name: scope_type, type: varchar(20), constraints: {nullable: false}}
+              - column: {name: scope_value, type: varchar(100), constraints: {nullable: false}}
+              - column: {name: version_no, type: int, constraints: {nullable: false}}
+              - column: {name: required_functions, type: varchar(200), constraints: {nullable: false}}
+              - column: {name: status, type: varchar(20), constraints: {nullable: false}}
+              - column: {name: reason, type: varchar(1000), constraints: {nullable: false}}
+              - column: {name: proposed_by, type: varchar(100), constraints: {nullable: false}}
+              - column: {name: proposed_by_id, type: bigint}
+              - column: {name: proposed_at, type: timestamp(6), constraints: {nullable: false}}
+              - column: {name: decided_by, type: varchar(100)}
+              - column: {name: decided_by_id, type: bigint}
+              - column: {name: decided_at, type: timestamp(6)}
+              - column: {name: decision_note, type: varchar(1000)}
+              - column: {name: lock_version, type: int, defaultValueNumeric: 0, constraints: {nullable: false}}
+        - addUniqueConstraint:
+            tableName: prod_signoff_policy
+            columnNames: scope_type, scope_value, version_no
+            constraintName: uk_prod_signoff_policy_version
+        - sql:
+            sql: |
+              INSERT INTO prod_signoff_policy (scope_type, scope_value, version_no, required_functions, status, reason,
+                  proposed_by, proposed_at, decided_by, decided_at, decision_note, lock_version)
+              VALUES ('DEFAULT', '*', 1, 'FINANCE,LEGAL,COMMERCIAL', 'ACTIVE',
+                  'Strict default (NS-SH02-003, NS-03): every release needs Finance, Legal and Commercial sign-off.',
+                  'system', CURRENT_TIMESTAMP, 'system', CURRENT_TIMESTAMP, 'Seeded default', 0);
+              INSERT INTO app_permission (permission_group, code, entity_name, action_name, can_maker_checker, function_name)
+              SELECT seed.g, seed.c, seed.e, seed.a, TRUE, seed.f FROM (
+                SELECT 'product' g, 'MANAGE_SIGNOFF_POLICY' c, 'SIGNOFF_POLICY' e, 'PROPOSE' a, 'Propose which functions sign off product releases' f UNION ALL
+                SELECT 'product', 'APPROVE_SIGNOFF_POLICY', 'SIGNOFF_POLICY', 'APPROVE', 'Approve or reject another person''s sign-off requirement change'
+              ) seed WHERE NOT EXISTS (SELECT 1 FROM app_permission x WHERE x.code = seed.c);
+              INSERT INTO app_role_permission (role_id, permission_id)
+              SELECT r.id, p.id FROM app_role r JOIN app_permission p ON p.code = 'MANAGE_SIGNOFF_POLICY'
+              WHERE r.name = 'Super Admin'
+                AND NOT EXISTS (SELECT 1 FROM app_role_permission x WHERE x.role_id = r.id AND x.permission_id = p.id);
+              INSERT INTO app_role_permission (role_id, permission_id)
+              SELECT r.id, p.id FROM app_role r JOIN app_permission p ON p.code = 'APPROVE_SIGNOFF_POLICY'
+              WHERE r.name = 'Compliance & Auditor'
+                AND NOT EXISTS (SELECT 1 FROM app_role_permission x WHERE x.role_id = r.id AND x.permission_id = p.id);
+  # Each function has its own role. The Super Admin role no longer holds the sign-off codes (migration 240 gave it all
+  # three, so in practice one person did all of it).
+  - changeSet:
+      id: 260-signoff-roles
+      author: nsure
+      changes:
+        - sql:
+            sql: |
+              DELETE FROM app_role_permission
+              WHERE role_id IN (SELECT id FROM app_role WHERE name = 'Super Admin')
+                AND permission_id IN (SELECT id FROM app_permission
+                    WHERE code IN ('SIGN_OFF_FINANCE', 'SIGN_OFF_LEGAL', 'SIGN_OFF_COMMERCIAL'));
+              INSERT INTO app_role (name, description, disabled, desk_access)
+              SELECT seed.n, seed.d, FALSE, TRUE FROM (
+                SELECT 'Finance Sign-off' n, 'Signs off the finance side of a product release (pricing, accounting, reserves). Cannot sign a release they made or approved.' d UNION ALL
+                SELECT 'Legal Sign-off', 'Signs off the legal side of a product release (wording, terms, regulatory). Cannot sign a release they made or approved.' UNION ALL
+                SELECT 'Commercial Sign-off', 'Signs off the commercial side of a product release (distribution, commission, market). Cannot sign a release they made or approved.'
+              ) seed WHERE NOT EXISTS (SELECT 1 FROM app_role x WHERE x.name = seed.n);
+              INSERT INTO app_role_permission (role_id, permission_id)
+              SELECT r.id, p.id FROM app_role r JOIN app_permission p
+                ON (r.name = 'Finance Sign-off' AND p.code IN ('READ_PRODUCT', 'SIGN_OFF_FINANCE'))
+                OR (r.name = 'Legal Sign-off' AND p.code IN ('READ_PRODUCT', 'SIGN_OFF_LEGAL'))
+                OR (r.name = 'Commercial Sign-off' AND p.code IN ('READ_PRODUCT', 'SIGN_OFF_COMMERCIAL'))
+              WHERE NOT EXISTS (SELECT 1 FROM app_role_permission x WHERE x.role_id = r.id AND x.permission_id = p.id);
+  - changeSet:
+      id: 260-signoff-demo-users
+      author: nsure
+      context: demo
+      comment: >-
+        NS-03: one demo login per sign-off function (password "password", demo installations only), so a release is
+        approved by admin and signed off by three other people.
+      changes:
+        - sql:
+            sql: |
+              INSERT INTO app_user (username, password, enabled)
+              SELECT seed.u, '$2a$10$dXJ3SW6G7P50lGmMkkmwe.20cQQubK3.HZWzG3YB1tlRy.fqvM/BG', TRUE FROM (
+                SELECT 'finance.signoff' u UNION ALL SELECT 'legal.signoff' UNION ALL SELECT 'commercial.signoff'
+              ) seed WHERE NOT EXISTS (SELECT 1 FROM app_user x WHERE x.username = seed.u);
+              INSERT INTO app_user_role (user_id, role_id)
+              SELECT u.id, r.id FROM app_user u JOIN app_role r
+                ON (u.username = 'finance.signoff' AND r.name = 'Finance Sign-off')
+                OR (u.username = 'legal.signoff' AND r.name = 'Legal Sign-off')
+                OR (u.username = 'commercial.signoff' AND r.name = 'Commercial Sign-off')
+              WHERE NOT EXISTS (SELECT 1 FROM app_user_role x WHERE x.user_id = u.id AND x.role_id = r.id);
+              INSERT INTO sec_staff_scope (username, scope_kind, scope_ref, recorded_by, recorded_at)
+              SELECT u.username, 'ALL', 'ALL', 'system', CURRENT_TIMESTAMP FROM app_user u
+              WHERE u.username IN ('finance.signoff', 'legal.signoff', 'commercial.signoff')
+                AND NOT EXISTS (SELECT 1 FROM sec_staff_scope s WHERE LOWER(s.username) = LOWER(u.username));

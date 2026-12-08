@@ -151,6 +151,9 @@ public enum PermissionCatalog {
     SIGN_OFF_FINANCE(null),
     SIGN_OFF_LEGAL(null),
     SIGN_OFF_COMMERCIAL(null),
+    // NS-03: which functions sign off a release, by product or domain; proposed by one person, approved by another.
+    MANAGE_SIGNOFF_POLICY(null),
+    APPROVE_SIGNOFF_POLICY(null),
     // NS-DAT-001 / NS-MIG-001: staged legacy loads and external identifier mapping.
     MIGRATE_DATA(null),
     READ_INTEGRATION(null),
@@ -170,6 +173,14 @@ public enum PermissionCatalog {
     public static final Set<String> BREAK_GLASS = Set.of(
             UPDATE_CONTROL.name(), OVERRIDE_CLAIM_FOUR_EYES.name(), PUBLISH_OWN_RATE_TABLE.name(),
             OVERRIDE_KYC_EVIDENCE.name());
+
+    /**
+     * NS-03: codes held by a function's own role, never by the top role, so one administrator cannot approve a
+     * release and also give its functional sign-offs, or approve their own sign-off requirement change.
+     */
+    public static final Set<String> SEGREGATED = Set.of(
+            SIGN_OFF_FINANCE.name(), SIGN_OFF_LEGAL.name(), SIGN_OFF_COMMERCIAL.name(),
+            APPROVE_SIGNOFF_POLICY.name());
 
     private final String capability;
 

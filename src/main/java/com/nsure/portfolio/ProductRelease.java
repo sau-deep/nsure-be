@@ -63,6 +63,8 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class ProductRelease {
 
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(ProductRelease.class);
+
     public static final String DRAFT = "Draft";
     public static final String IN_REVIEW = ProductConfigHistory.IN_REVIEW;
     public static final String APPROVED = "Approved";
@@ -86,7 +88,8 @@ public class ProductRelease {
 
     public record ChecklistView(String configRef, int version, String status, boolean passed, List<CheckItem> items,
             JsonNode manifest, String manifestChecksum, boolean manifestFrozen, boolean manifestMatches,
-            List<GoldenCaseView> goldenCases, List<ProductRules.RuleDef> ruleCatalog, List<String> actions) {
+            List<GoldenCaseView> goldenCases, List<ProductRules.RuleDef> ruleCatalog, List<String> actions,
+            ReleaseSignOffControl.Status signOffs) {
     }
 
     private final EntityManager em;
@@ -124,22 +127,67 @@ public class ProductRelease {
 
     /** NS-SH02-002/003: formulas, sign-offs and the wording test. */
     private ProductControls controls;
-    /** NS-SH02-003: activation needs the three sign-offs ({@code nsure.product.release-signoffs}, on by default). */
+    /** NS-SH02-003 / NS-03: who must sign off a release, and the separation between maker, approver and signers. */
+    private ReleaseSignOffControl signOffControl;
+    /**
+     * NS-SH02-003: activation needs the functional sign-offs ({@code nsure.product.release-signoffs}, on by default).
+     * A deployment property, not an administrative setting: the test suite switches it off for tests that predate
+     * the sign-offs. While it is on, the separation rules themselves cannot be configured away.
+     */
     private boolean releaseSignOffs = true;
 
     @org.springframework.beans.factory.annotation.Autowired
-    void productControls(ProductControls controls,
+    void productControls(ProductControls controls, ReleaseSignOffControl signOffControl,
             @Value("${nsure.product.release-signoffs:true}") boolean releaseSignOffs) {
         this.controls = controls;
+        this.signOffControl = signOffControl;
         this.releaseSignOffs = releaseSignOffs;
     }
 
-    /** {function FINANCE|LEGAL|COMMERCIAL, note}: a function's sign-off of the approved release. */
+    /**
+     * {function FINANCE|LEGAL|COMMERCIAL, decision APPROVED|REJECTED (default APPROVED), note}: one function's
+     * decision on the approved release (NS-03). The release must still be exactly as approved.
+     */
     @Transactional
     public List<Map<String, Object>> signOff(String ref, JsonNode body) {
+        AppUser actor = security.authenticatedUser();
         ProductConfiguration row = config(ref);
         requireStatus(row, Set.of(APPROVED), "signed off (approve it first)");
-        return controls.signOff(row, history.madeBy(row), body);
+        String current = sha256(write(evaluate(row, false).manifest()));
+        signOffControl.signOff(row, actor, text(body, "function"), text(body, "decision"), text(body, "note"),
+                current, history.madeBy(row), targetProduct(row));
+        return controls.signOffs(ref);
+    }
+
+    /** NS-03: the sign-off state of a configuration for the signed-in user, with its blockers and allowed actions. */
+    @Transactional(readOnly = true)
+    public ReleaseSignOffControl.Status signOffStatus(String ref) {
+        AppUser viewer = user("READ_PRODUCT");
+        ProductConfiguration row = config(ref);
+        return signOffStatus(row, viewer, sha256(write(evaluate(row, false).manifest())));
+    }
+
+    private ReleaseSignOffControl.Status signOffStatus(ProductConfiguration row, AppUser viewer, String checksum) {
+        return signOffControl.status(row, viewer, checksum, history.madeBy(row), targetProduct(row), releaseSignOffs);
+    }
+
+    @Transactional(readOnly = true)
+    public List<Map<String, Object>> signOffPolicies() {
+        return signOffControl.policies(security.authenticatedUser());
+    }
+
+    @Transactional
+    public Map<String, Object> proposeSignOffPolicy(JsonNode body) {
+        return signOffControl.propose(body, security.authenticatedUser());
+    }
+
+    @Transactional
+    public Map<String, Object> decideSignOffPolicy(long id, JsonNode body) {
+        if (body == null || !body.has("approve") || !body.get("approve").isBoolean()) {
+            throw new com.nsure.common.exception.InvalidFieldException("approve", "approve must be true or false.");
+        }
+        return signOffControl.decide(id, body.get("approve").asBoolean(), text(body, "note"),
+                security.authenticatedUser());
     }
 
     @Transactional
@@ -207,6 +255,10 @@ public class ProductRelease {
      * Content changed on an approved or released configuration: its approval and frozen manifest no longer describe it.
      */
     void contentChanged(ProductConfiguration row) {
+        // NS-03: a material change closes the approved revision; its sign-offs no longer count.
+        if (signOffControl != null && row.getRef() != null) {
+            signOffControl.invalidate(row.getRef(), "The release changed after approval", actorName());
+        }
         row.setApprovedBy(null);
         row.setApprovedAt(null);
         row.setManifest(null);
@@ -218,6 +270,11 @@ public class ProductRelease {
      * The release checklist must pass; the plan is then published, or scheduled when its effective date is ahead.
      */
     void activateFromSave(ProductConfiguration row, String actor) {
+        if (releaseSignOffs) {
+            // NS-03: saving straight to Active would skip the functional sign-offs.
+            throw new IllegalArgumentException(row.getRef() + " is released from its release drawer: approve it,"
+                    + " collect the required sign-offs, then Activate. It cannot be saved as Active.");
+        }
         Evaluation evaluation = evaluate(row, true);
         if (row.getManifestChecksum() != null
                 && !row.getManifestChecksum().equals(sha256(write(evaluation.manifest())))) {
@@ -264,6 +321,7 @@ public class ProductRelease {
         ProductConfiguration row = config(ref);
         requireStatus(row, Set.of(IN_REVIEW), "approved");
         requireChecker(row, actor, "approve");
+        String maker = history.madeBy(row);
         Evaluation evaluation = evaluate(row, true);
         requirePassed(row, evaluation, false);
         row.setApprovedBy(actor.getUsername());
@@ -273,6 +331,10 @@ public class ProductRelease {
         row.setManifestChecksum(sha256(manifest));
         PortfolioViews.ConfigView view = transition(row, APPROVED, actor.getUsername(), "Approved for release"
                 + (blank(note) ? "" : ": " + note.trim()), note);
+        // NS-03: the sign-offs are given against this approval: an immutable revision of the frozen manifest.
+        if (releaseSignOffs) {
+            signOffControl.openRevision(row, targetProduct(row), maker, actor);
+        }
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("configRef", row.getRef());
         data.put("version", row.getVersionNo());
@@ -292,6 +354,7 @@ public class ProductRelease {
         requireStatus(row, Set.of(IN_REVIEW, APPROVED), "rejected");
         requireChecker(row, actor, "reject");
         String text = required(reason, "reason", 500);
+        signOffControl.invalidate(row.getRef(), "Returned to draft: " + text, actor.getUsername());
         contentChanged(row);
         return transition(row, DRAFT, actor.getUsername(), "Returned to draft: " + text, text);
     }
@@ -314,13 +377,10 @@ public class ProductRelease {
                     + " release as it stands now.");
         }
         requirePassed(row, evaluation, false);
-        // NS-SH02-003: Finance, Legal and Commercial have each signed off this version's frozen manifest.
-        if (releaseSignOffs && controls != null) {
-            List<String> missing = controls.missingSignOffs(row);
-            if (!missing.isEmpty()) {
-                throw new IllegalArgumentException(row.getRef() + " needs the " + String.join(", ", missing)
-                        .toLowerCase(Locale.ROOT) + " sign-off(s) of the approved release before it is activated.");
-            }
+        // NS-SH02-003 / NS-03: every required function signed off this revision, each by a different person who
+        // neither made nor approved it, and not the activator. Re-checked here with the revision row locked.
+        if (releaseSignOffs) {
+            signOffControl.requireReleasable(row, actor, checksum, history.madeBy(row), targetProduct(row));
         }
         String previous = row.getStatus();
         JsonNode before = history.content(row);
@@ -391,6 +451,16 @@ public class ProductRelease {
                 ProductConfiguration.class).setParameter("s", SCHEDULED).getResultList()) {
             LocalDate effective = date(row.getEffectiveOn());
             if (effective != null && !effective.isAfter(com.nsure.common.BusinessTime.today())) {
+                // NS-03: the job only completes a release whose sign-offs were verified at activation; it never
+                // approves or signs anything itself.
+                if (releaseSignOffs && !signOffControl.isReleased(row.getRef(), row.getManifestChecksum())) {
+                    LOG.warn("Scheduled release {} held: no verified sign-offs for manifest {}", row.getRef(),
+                            row.getManifestChecksum());
+                    evidence.record(WorkflowHistory.SYSTEM, "Scheduled release held", "ProductConfiguration",
+                            row.getRef(), "No verified sign-offs for manifest " + row.getManifestChecksum()
+                                    + "; it stays Scheduled until it is released through its sign-offs.");
+                    continue;
+                }
                 CoverTier tier = row.getPublishedTierId() == null ? null : em.find(CoverTier.class, row.getPublishedTierId());
                 if (tier != null) {
                     tier.putOnSale();
@@ -905,6 +975,20 @@ public class ProductRelease {
         items.add(new CheckItem("review", "Independent approval", reviewed, true,
                 row.getApprovedBy() == null ? "Not approved yet (by someone other than " + (maker == null ? "the maker" : maker) + ")"
                         : "Approved by " + row.getApprovedBy() + (maker == null ? "" : "; made by " + maker)));
+
+        // NS-03: once approved, the functional sign-offs are on the checklist (activation needs them).
+        if (releaseSignOffs && signOffControl != null && APPROVED.equals(row.getStatus())) {
+            ReleaseSignOffControl.Status s = signOffControl.status(row, null, sha256(write(manifest)), maker,
+                    targetProduct(row), true);
+            String detail = s.complete()
+                    ? s.functions().stream().filter(ReleaseSignOffControl.FunctionView::required)
+                            .map(f -> ReleaseSignOffControl.title(f.function()) + " by " + f.signedBy())
+                            .reduce((a, b) -> a + ", " + b).orElse("None required")
+                    : String.join(" ", s.blockers().stream().map(b -> b.function() == null ? b.message()
+                            : b.message() + ("MISSING_SIGNOFF".equals(b.code()) ? " " + who(s, b.function()) : ""))
+                            .toList());
+            items.add(new CheckItem("signoffs", "Functional sign-offs", s.complete(), true, detail));
+        }
         return new Evaluation(items, manifest, golden);
     }
 
@@ -1055,7 +1139,10 @@ public class ProductRelease {
                 actions.add("reject");
             }
             case APPROVED -> {
-                actions.add("activate");
+                // NS-03: Activate is offered only once the sign-offs are complete; until then they are outstanding.
+                boolean signed = !releaseSignOffs || evaluation.items().stream()
+                        .noneMatch(i -> "signoffs".equals(i.key()) && !i.ok());
+                actions.add(signed ? "activate" : "signoff");
                 actions.add("reject");
             }
             case ACTIVE, SCHEDULED -> actions.add("withdraw");
@@ -1070,12 +1157,32 @@ public class ProductRelease {
                 frozen == null ? evaluation.manifest() : frozen, row.getManifestChecksum() == null ? checksum
                         : row.getManifestChecksum(), frozen != null,
                 row.getManifestChecksum() == null || checksum.equals(row.getManifestChecksum()), evaluation.golden(),
-                ProductRules.CATALOG, actions);
+                ProductRules.CATALOG, actions, signOffControl == null ? null
+                        : signOffStatus(row, security.authenticatedUser(), checksum));
+    }
+
+    /** Who may still give a function's sign-off, for the checklist line. */
+    private static String who(ReleaseSignOffControl.Status s, String function) {
+        return s.functions().stream().filter(f -> f.function().equals(function)).findFirst()
+                .map(f -> "(" + (f.roles().isEmpty() ? "no role holds " + f.permission() : "role "
+                        + String.join(", ", f.roles())) + (f.eligibleUsers().isEmpty() ? "; nobody eligible yet"
+                        : "; eligible: " + String.join(", ", f.eligibleUsers())) + ")")
+                .orElse("");
+    }
+
+    private String actorName() {
+        try {
+            return security.authenticatedUser().getUsername();
+        } catch (RuntimeException ex) {
+            return WorkflowHistory.SYSTEM;
+        }
     }
 
     private void requirePassed(ProductConfiguration row, Evaluation evaluation, boolean includeReview) {
+        // The sign-offs have their own check at activation (ReleaseSignOffControl.requireReleasable).
         List<String> failing = evaluation.items().stream()
-                .filter(i -> i.blocking() && !i.ok() && (includeReview || !"review".equals(i.key())))
+                .filter(i -> i.blocking() && !i.ok() && !"signoffs".equals(i.key())
+                        && (includeReview || !"review".equals(i.key())))
                 .map(i -> i.label() + ": " + i.detail()).toList();
         if (!failing.isEmpty()) {
             throw new IllegalArgumentException(row.getRef() + " does not pass its release checklist:\n"
