@@ -308,6 +308,9 @@ public final class ApiAccessRules {
             rule(POST, "/portfolio/products/*/migrations/*/approve", anyOf("ACTIVATE_PRODUCT")),
             rule(POST, "/portfolio/products/*/migrations/*/reject", anyOf("ACTIVATE_PRODUCT")),
             rule(GET, "/portfolio/product-configs/*/checklist", anyOf("READ_PRODUCT")),
+            // Nsure 02: the impact review of a change to a plan on sale, and the rate tables a plan may use.
+            rule(POST, "/portfolio/product-configs/*/impact-review", anyOf("ACTIVATE_PRODUCT")),
+            rule(GET, "/portfolio/product-rate-tables", anyOf("READ_PRODUCT")),
             // NS-SH02-001/002/003, NS-SH03-002/005/006, NS-SH05-005: product controls.
             rule(GET, "/portfolio/product-settings", anyOf("READ_PRODUCT")),
             rule(GET, "/portfolio/formulas", anyOf("READ_PRODUCT")),

@@ -141,6 +141,13 @@ public class ApiExceptionHandler {
                 + " Refresh to see the latest and try again."));
     }
 
+    /** Nsure 02: another request held the record's lock (e.g. a second activation) for longer than the lock wait. */
+    @ExceptionHandler({jakarta.persistence.PessimisticLockException.class, jakarta.persistence.LockTimeoutException.class,
+            org.springframework.dao.PessimisticLockingFailureException.class})
+    public ResponseEntity<ApiError> locked(RuntimeException ex) {
+        return stale(new StaleVersionException("Someone else is changing this record right now. Refresh and try again."));
+    }
+
     @ExceptionHandler(org.springframework.web.method.annotation.MethodArgumentTypeMismatchException.class)
     public ResponseEntity<ApiError> wrongType(org.springframework.web.method.annotation.MethodArgumentTypeMismatchException ex) {
         return invalid(ex.getName(), ex.getName() + " has the wrong format.");

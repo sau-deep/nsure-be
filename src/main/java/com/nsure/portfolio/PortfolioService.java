@@ -1402,6 +1402,8 @@ public class PortfolioService {
             throw new IllegalArgumentException("Describe the plan's benefits in at most 500 characters.");
         }
         boolean created = tier == null;
+        // Nsure 02 (NS-02): a rate-priced plan keeps the cover its rates were priced for.
+        productRelease.requirePlanEditPriced(tier, cover);
         if (created) {
             tier = new CoverTier(product, name);
         }
@@ -1410,6 +1412,7 @@ public class PortfolioService {
                 body.path("active").asBoolean(created || tier.isActive()));
         em.persist(tier);
         em.flush();
+        productRelease.recordPlanEdit(tier, user.getUsername());
         history.record("Product", product.getName(), product.getName(), created ? "Plan added" : "Plan changed", null,
                 null, name + ": cover " + cover + ", premium " + premium + " " + frequency.toLowerCase(Locale.ROOT)
                         + (tier.isActive() ? "" : " (withdrawn)"), user.getUsername());
@@ -2094,21 +2097,28 @@ public class PortfolioService {
         if (activationChange) {
             actor.validateHasPermissionTo("ACTIVATE_PRODUCT");
         }
+        // Nsure 02 (NS-08): an edit names the content version it was made on; a stale edit is refused, never merged.
+        if (ref != null && body.hasNonNull("expectedVersion")
+                && body.get("expectedVersion").asInt(-1) != row.getVersionNo()) {
+            throw new com.nsure.common.exception.StaleVersionException(ref + " is now at v" + row.getVersionNo()
+                    + " (you edited v" + body.get("expectedVersion").asText() + "). Reopen it to see the latest"
+                    + " content, then make your change again.");
+        }
         // The state being replaced, kept below as an immutable snapshot (NS-SH02-003, NS-DAT-004).
         JsonNode before = ref == null ? null : configHistory.content(row);
+        String previousEffective = ref == null ? null : row.getEffectiveOn();
         if (ref == null) {
             row.setRef(nextRef("CFG-", 3, ProductConfiguration.class));
             row.setDisplayOrder(0);
             row.setVersionNo(1);
-        } else {
-            row.setVersionNo(row.getVersionNo() + 1);
         }
         row.setName(text(body, "name"));
         row.setCode(text(body, "code"));
         row.setDomain(defaultText(body, "domain", "Individual Life"));
         row.setCurrency(defaultText(body, "currency", com.nsure.common.InsurerCurrency.code()));
         row.setDescription(defaultText(body, "description", row.getName()));
-        row.setEffectiveOn(defaultText(body, "effective", "2026-10-01"));
+        // NS-06: the effective date defaults to today's business date, never a fixed date.
+        row.setEffectiveOn(defaultText(body, "effective", com.nsure.common.BusinessTime.today().toString()));
         row.setMinAge(body.path("minAge").asInt(18));
         row.setMaxAge(body.path("maxAge").asInt(65));
         row.setWaitingMonths(body.path("waiting").asInt(3));
@@ -2123,10 +2133,16 @@ public class PortfolioService {
         row.setApprovals(body.path("approvals").asBoolean(false));
         // SH02 release fields (catalogue product, plan, typed rules, rate table), validated against their schema.
         productRelease.applyReleaseFields(row, body);
+        // NS-07/NS-02/NS-06: product, plan, rate table, cover basis and effective date are checked as saved.
+        productRelease.validateForSave(row, previousEffective);
         row.setStatus(requested);
         JsonNode after = configHistory.content(row);
         boolean active = "active".equalsIgnoreCase(requested);
         boolean changed = before == null || !before.equals(after);
+        if (changed && ref != null) {
+            // NS-08: the version counts content; a save that only changes status keeps it.
+            row.setVersionNo(row.getVersionNo() + 1);
+        }
         if (active && (!"active".equalsIgnoreCase(current) || changed)) {
             // Maker-checker: content reaches Active only as reviewed, and only by someone who did not write it.
             configHistory.requireIndependentActivation(ref, current, before, after, actor.getUsername());
@@ -2143,7 +2159,7 @@ public class PortfolioService {
             productRelease.activateFromSave(row, actor.getUsername());
         } else if (!active && current != null && ("active".equalsIgnoreCase(current)
                 || ProductRelease.SCHEDULED.equalsIgnoreCase(current))) {
-            productRelease.withdrawFromSave(row, actor.getUsername());
+            productRelease.withdrawFromSave(row, actor.getUsername(), current);
         }
         configHistory.record(row, before, actor.getUsername());
         configHistory.publishStatusChange(row, current, actor.getUsername());

@@ -131,6 +131,15 @@ public class ProductConfiguration {
     @Column(name = "imported_from", length = 200)
     private String importedFrom;
 
+    /** Nsure 02 (NS-08): optimistic lock, so two edits or two activations of one configuration cannot both win. */
+    @jakarta.persistence.Version
+    @Column(name = "lock_version", nullable = false)
+    private long lockVersion;
+
+    public long getLockVersion() {
+        return lockVersion;
+    }
+
     public Long getId() {
         return id;
     }
