@@ -575,3 +575,6 @@ databaseChangeLog:
   - include:
       file: changes/259-onboarding-kyc-auth.yaml
       relativeToChangelogFile: true
+  - include:
+      file: changes/260-release-signoff-segregation.yaml
+      relativeToChangelogFile: true

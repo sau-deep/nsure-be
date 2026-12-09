@@ -316,6 +316,12 @@ public final class ApiAccessRules {
             rule(GET, "/portfolio/product-configs/*/signoffs", anyOf("READ_PRODUCT")),
             rule(POST, "/portfolio/product-configs/*/signoffs", anyOf("SIGN_OFF_FINANCE", "SIGN_OFF_LEGAL",
                     "SIGN_OFF_COMMERCIAL")),
+            // NS-03: sign-off status per user, and the maker-checker policy of which functions sign off.
+            rule(GET, "/portfolio/product-configs/*/signoff-status", anyOf("READ_PRODUCT")),
+            rule(GET, "/portfolio/signoff-policies", anyOf("READ_PRODUCT", "READ_CONTROL", "MANAGE_SIGNOFF_POLICY",
+                    "APPROVE_SIGNOFF_POLICY")),
+            rule(POST, "/portfolio/signoff-policies", anyOf("MANAGE_SIGNOFF_POLICY")),
+            rule(POST, "/portfolio/signoff-policies/*/decision", anyOf("APPROVE_SIGNOFF_POLICY")),
             rule(GET, "/portfolio/price-components", anyOf("READ_PRODUCT")),
             rule(PUT, "/portfolio/price-components", anyOf("UPDATE_PRODUCT")),
             rule(DELETE, "/portfolio/price-components/*", anyOf("UPDATE_PRODUCT")),

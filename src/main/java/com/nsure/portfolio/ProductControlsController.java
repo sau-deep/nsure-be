@@ -52,10 +52,34 @@ public class ProductControlsController {
         return controls.signOffs(ref);
     }
 
-    /** {function FINANCE|LEGAL|COMMERCIAL, note} */
+    /** {function FINANCE|LEGAL|COMMERCIAL, decision APPROVED|REJECTED, note} */
     @PostMapping("/product-configs/{ref}/signoffs")
     public List<Map<String, Object>> signOff(@PathVariable String ref, @RequestBody JsonNode body) {
         return release.signOff(ref, body);
+    }
+
+    /** NS-03: required, given and outstanding sign-offs, who may still give them, blockers and allowed actions. */
+    @GetMapping("/product-configs/{ref}/signoff-status")
+    public ReleaseSignOffControl.Status signOffStatus(@PathVariable String ref) {
+        return release.signOffStatus(ref);
+    }
+
+    /** NS-03: which functions sign off releases, by product or domain, with every proposed and decided version. */
+    @GetMapping("/signoff-policies")
+    public List<Map<String, Object>> signOffPolicies() {
+        return release.signOffPolicies();
+    }
+
+    /** {scopeType PRODUCT|DOMAIN|DEFAULT, scopeValue, functions [..], reason}: waits for a second person. */
+    @PostMapping("/signoff-policies")
+    public Map<String, Object> proposeSignOffPolicy(@RequestBody JsonNode body) {
+        return release.proposeSignOffPolicy(body);
+    }
+
+    /** {approve true|false, note}: someone other than the proposer. */
+    @PostMapping("/signoff-policies/{id}/decision")
+    public Map<String, Object> decideSignOffPolicy(@PathVariable long id, @RequestBody JsonNode body) {
+        return release.decideSignOffPolicy(id, body);
     }
 
     @GetMapping("/price-components")

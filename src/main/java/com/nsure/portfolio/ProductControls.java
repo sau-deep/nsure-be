@@ -49,7 +49,6 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class ProductControls {
 
-    public static final Set<String> SIGN_OFF_FUNCTIONS = Set.of("FINANCE", "LEGAL", "COMMERCIAL");
     static final Set<String> COMPONENT_TYPES = Set.of("DISCOUNT", "FEE", "TAX");
     static final Set<String> BASES = Set.of("PERCENT", "FIXED");
     static final Set<String> CALC_TYPES = Set.of("LOADING", "PRORATION", "REFUND", "PRICE_COMPONENTS");
@@ -146,44 +145,6 @@ public class ProductControls {
         user("READ_PRODUCT");
         return jdbc.queryForList("select * from prod_release_signoff where config_ref = ? order by id", configRef)
                 .stream().map(ProductControls::camel).toList();
-    }
-
-    /** {function FINANCE|LEGAL|COMMERCIAL, note}: one function's sign-off of the release as approved. */
-    @Transactional
-    public List<Map<String, Object>> signOff(ProductConfiguration row, String maker, JsonNode body) {
-        String function = required(body, "function").toUpperCase(Locale.ROOT);
-        if (!SIGN_OFF_FUNCTIONS.contains(function)) {
-            throw new InvalidFieldException("function", "function must be FINANCE, LEGAL or COMMERCIAL.");
-        }
-        AppUser user = user("SIGN_OFF_" + function);
-        if (row.getManifestChecksum() == null) {
-            throw new ConflictException(row.getRef() + " must be approved before it is signed off.");
-        }
-        if (maker != null && user.getUsername().equalsIgnoreCase(maker)) {
-            throw new NoAuthorizationException("You made " + row.getRef() + ", so another person signs it off.");
-        }
-        jdbc.update("delete from prod_release_signoff where config_ref = ? and version_no = ? and function_code = ?",
-                row.getRef(), row.getVersionNo(), function);
-        jdbc.update("insert into prod_release_signoff (config_ref, version_no, function_code, manifest_checksum, note,"
-                        + " signed_by, signed_at) values (?, ?, ?, ?, ?, ?, ?)", row.getRef(), row.getVersionNo(), function,
-                row.getManifestChecksum(), clip(text(body, "note"), 500), user.getUsername(), LocalDateTime.now());
-        audit.record(user.getUsername(), function + " sign-off", "ProductConfiguration", row.getRef(),
-                "v" + row.getVersionNo() + " manifest " + row.getManifestChecksum());
-        return signOffs(row.getRef());
-    }
-
-    /** The functions still to sign off this version's frozen manifest; empty when the release may be activated. */
-    public List<String> missingSignOffs(ProductConfiguration row) {
-        List<String> missing = new ArrayList<>();
-        for (String function : List.of("FINANCE", "LEGAL", "COMMERCIAL")) {
-            Integer n = jdbc.queryForObject("select count(*) from prod_release_signoff where config_ref = ? and"
-                    + " version_no = ? and function_code = ? and manifest_checksum = ?", Integer.class, row.getRef(),
-                    row.getVersionNo(), function, row.getManifestChecksum());
-            if (n == null || n == 0) {
-                missing.add(function);
-            }
-        }
-        return missing;
     }
 
     /** The merge fields in the wording that would not resolve at issue; empty when the wording test passes. */
