@@ -183,11 +183,14 @@ public class ProductRelease {
 
     @Transactional
     public Map<String, Object> decideSignOffPolicy(long id, JsonNode body) {
-        if (body == null || !body.has("approve") || !body.get("approve").isBoolean()) {
+        // Who decides, and whether they may, is settled before anything in the request is read.
+        AppUser actor = security.authenticatedUser();
+        actor.validateHasPermissionTo("APPROVE_SIGNOFF_POLICY");
+        JsonNode approve = body == null ? null : body.get("approve");
+        if (approve == null || !approve.isBoolean()) {
             throw new com.nsure.common.exception.InvalidFieldException("approve", "approve must be true or false.");
         }
-        return signOffControl.decide(id, body.get("approve").asBoolean(), text(body, "note"),
-                security.authenticatedUser());
+        return signOffControl.decide(id, approve.booleanValue(), text(body, "note"), actor);
     }
 
     @Transactional

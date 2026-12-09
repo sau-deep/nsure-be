@@ -417,14 +417,14 @@ public class ReleaseSignOffControl {
                 blockers.add(new Blocker("REJECTED", fn, title(fn) + " rejected the release (" + d.signedBy() + ": "
                         + d.note() + "). Return it to draft."));
             }
-            List<String[]> holders = holders("SIGN_OFF_" + fn);
+            List<Holder> holders = holders("SIGN_OFF_" + fn);
             List<String> eligible = new ArrayList<>();
             Set<String> roles = new LinkedHashSet<>();
-            for (String[] h : holders) {
-                roles.add(h[2]);
-                if (shown == null || separation(shown, Long.valueOf(h[0]), h[1], maker, decisions, fn) == null) {
-                    if (!eligible.contains(h[1])) {
-                        eligible.add(h[1]);
+            for (Holder h : holders) {
+                roles.add(h.role());
+                if (shown == null || separation(shown, h.id(), h.username(), maker, decisions, fn) == null) {
+                    if (!eligible.contains(h.username())) {
+                        eligible.add(h.username());
                     }
                 }
             }
@@ -552,13 +552,16 @@ public class ReleaseSignOffControl {
                 revisionId);
     }
 
-    /** {user id, username, role} for every enabled user holding the code through an enabled role. */
-    private List<String[]> holders(String code) {
+    private record Holder(long id, String username, String role) {
+    }
+
+    /** Every enabled user holding the code through an enabled role, with that role. */
+    private List<Holder> holders(String code) {
         return jdbc.query("select distinct u.id, u.username, r.name from app_user u join app_user_role ur on"
                 + " ur.user_id = u.id join app_role r on r.id = ur.role_id join app_role_permission rp on rp.role_id ="
                 + " r.id join app_permission p on p.id = rp.permission_id where p.code = ? and u.enabled = TRUE and"
-                + " (r.disabled is null or r.disabled = FALSE) order by u.username", (rs, n) -> new String[] {
-                        String.valueOf(rs.getLong(1)), rs.getString(2), rs.getString(3)}, code);
+                + " (r.disabled is null or r.disabled = FALSE) order by u.username", (rs, n) -> new Holder(rs.getLong(1),
+                        rs.getString(2), rs.getString(3)), code);
     }
 
     private Long userId(String username) {
