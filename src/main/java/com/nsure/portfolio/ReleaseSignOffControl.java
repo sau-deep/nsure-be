@@ -19,7 +19,6 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -186,7 +185,8 @@ public class ReleaseSignOffControl {
         if (!"PENDING".equals(row.get("status"))) {
             throw new ConflictException("This change is already " + row.get("status") + ".");
         }
-        if (Objects.equals(asLong(row.get("proposed_by_id")), actor.getId())
+        if (same(asLong(row.get("proposed_by_id")), String.valueOf(row.get("proposed_by")), actor.getId(),
+                actor.getUsername())
                 || actor.getUsername().equalsIgnoreCase(String.valueOf(row.get("proposed_by")))) {
             throw new NoAuthorizationException("You proposed this change, so another person approves or rejects it"
                     + " (maker-checker).");
@@ -352,7 +352,7 @@ public class ReleaseSignOffControl {
             String key = d.signedById() == null ? "u:" + d.signedBy().toLowerCase(Locale.ROOT) : "#" + d.signedById();
             if (!signers.add(key) || same(d.signedById(), d.signedBy(), rev.approvedById(), rev.approvedBy())
                     || same(d.signedById(), d.signedBy(), rev.makerId(), rev.maker())
-                    || maker != null && d.signedBy().equalsIgnoreCase(maker)) {
+                    || (maker != null && d.signedBy().equalsIgnoreCase(maker))) {
                 throw new IllegalArgumentException("The sign-offs of " + row.getRef() + " are not independent ("
                         + title(d.function()) + " by " + d.signedBy() + "). Return it to draft and approve it again.");
             }
@@ -473,7 +473,7 @@ public class ReleaseSignOffControl {
     private static String separation(Revision rev, Long userId, String username, String maker,
             List<Decision> decisions, String function) {
         if (same(userId, username, rev.makerId(), rev.maker())
-                || maker != null && maker.equalsIgnoreCase(username)) {
+                || (maker != null && maker.equalsIgnoreCase(username))) {
             return "You made " + rev.configRef() + ", so another person signs it off.";
         }
         if (same(userId, username, rev.approvedById(), rev.approvedBy())) {
