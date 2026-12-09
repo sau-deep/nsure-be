@@ -111,6 +111,8 @@ public enum PermissionCatalog {
     UPDATE_RATE_TABLE("rate.write"),
     PUBLISH_RATE_TABLE("rate.publish"),
     PUBLISH_OWN_RATE_TABLE("rate.publish.self"),
+    // NS-10: an exception to the re-rate notice period, decided by Compliance for someone else's request.
+    APPROVE_RATE_NOTICE_EXCEPTION(null),
     READ_CONTROL("controls.read"),
     UPDATE_CONTROL("controls.write"),
 
@@ -180,7 +182,7 @@ public enum PermissionCatalog {
      */
     public static final Set<String> SEGREGATED = Set.of(
             SIGN_OFF_FINANCE.name(), SIGN_OFF_LEGAL.name(), SIGN_OFF_COMMERCIAL.name(),
-            APPROVE_SIGNOFF_POLICY.name());
+            APPROVE_SIGNOFF_POLICY.name(), APPROVE_RATE_NOTICE_EXCEPTION.name());
 
     private final String capability;
 

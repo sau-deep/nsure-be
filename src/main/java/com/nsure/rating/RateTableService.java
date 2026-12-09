@@ -35,14 +35,21 @@ import org.springframework.transaction.annotation.Transactional;
 public class RateTableService {
 
     private static final int MAX_ERRORS = 12;
+    /** The column precisions (decimal(10,2) and decimal(12,2)). */
+    private static final BigDecimal MAX_PREMIUM = new BigDecimal("99999999.99");
+    private static final BigDecimal MAX_COVER = new BigDecimal("9999999999.99");
 
     private final EntityManager em;
     /** D02: the approved rating basis (age basis and factors) of each product. */
     private final RatingBasisService ratingBasis;
 
-    public RateTableService(EntityManager em, RatingBasisService ratingBasis) {
+    /** NS-10 / NS-11: notices, exceptions and the signed-in user's permitted actions on each version. */
+    private final RateNoticeLedger ledger;
+
+    public RateTableService(EntityManager em, RatingBasisService ratingBasis, RateNoticeLedger ledger) {
         this.em = em;
         this.ratingBasis = ratingBasis;
+        this.ledger = ledger;
     }
 
     private static final com.fasterxml.jackson.databind.ObjectMapper JSON = new com.fasterxml.jackson.databind.ObjectMapper();
@@ -110,7 +117,8 @@ public class RateTableService {
                     current.map(v -> v.getValidFrom().toString()).orElse(""),
                     items.size(),
                     items.stream().map(i -> i.getLifeType().getRelationshipName()).distinct().toList(),
-                    fromPrice(items)));
+                    fromPrice(items), table.getCurrency(),
+                    versions(table).stream().findFirst().map(RateTableVersion::getStatus).orElse("")));
         }
         return rows;
     }
@@ -410,16 +418,36 @@ public class RateTableService {
                 .filter(v -> RateTableVersion.PUBLISHED.equals(v.getStatus()))
                 .max(Comparator.comparingInt(RateTableVersion::getVersionNo)).orElse(null);
         List<RateTableViews.VersionSummary> history = new ArrayList<>();
+        LocalDate today = com.nsure.common.BusinessTime.today();
+        int noticeDays = ledger.noticeDays();
         for (RateTableVersion version : versions) {
+            List<RateTableItem> rows = items(version);
+            boolean reRate = (current != null && current != version) || version.getNoticeId() != null;
+            String hash = RateNoticeLedger.contentHash(rows);
+            Optional<RateNotice> notice = reRate ? ledger.notice(version, hash) : Optional.empty();
+            Optional<RateNoticeException> exception = reRate ? ledger.liveException(version, hash)
+                    .or(() -> ledger.exceptions(version).stream().filter(e -> e.getContentHash().equals(hash)).findFirst())
+                    : Optional.empty();
+            boolean open = version.isEditable() || RateTableVersion.PENDING_APPROVAL.equals(version.getStatus());
+            LocalDate earliest = open ? ledger.earliestEffective(reRate, notice,
+                    exception.filter(e -> RateNoticeException.APPROVED.equals(e.getStatus())).isPresent(), today) : null;
+            RateNoticeLedger.Actions actions = ledger.actions(version, rows, reRate, open ? gaps(rows, rules) : List.of());
             history.add(new RateTableViews.VersionSummary(
                     version.getVersionNo(), version.getLabel(), version.getValidFrom().toString(),
                     version.getValidTo() == null ? "" : version.getValidTo().toString(),
                     version.getSource(), blank(version.getCreatedBy()), blank(version.getChangeSummary()),
-                    items(version).size(), version == current, version.getStatus(),
+                    rows.size(), version == current, version.getStatus(),
                     version.getEffectiveFrom() == null ? "" : version.getEffectiveFrom().toString(),
                     blank(version.getSubmittedBy()), blank(version.getApprovedBy()),
                     blank(version.getRejectionReason()), blank(version.getOverrideReason()),
-                    version.getUpdatedAt() == null ? "" : version.getUpdatedAt().toString()));
+                    version.getUpdatedAt() == null ? "" : version.getUpdatedAt().toString(),
+                    wallClock(version.getCreatedAt()), wallClock(version.getContentAt()), reRate, noticeDays,
+                    notice.map(n -> new RateTableViews.Notice(n.getId(), n.getEvidenceRef(), n.getChannel(),
+                            n.getIssuedOn().toString(), n.getRecordedBy(), wallClock(n.getRecordedAt()))).orElse(null),
+                    exception.map(e -> new RateTableViews.NoticeExceptionView(e.getId(), e.getStatus(), e.getReason(),
+                            e.getRequestedBy(), wallClock(e.getRequestedAt()), blank(e.getDecidedBy()),
+                            wallClock(e.getDecidedAt()), blank(e.getDecisionNote()))).orElse(null),
+                    earliest == null ? "" : earliest.toString(), actions.permitted(), actions.blocked()));
         }
         return new RateTableViews.Detail(
                 table.getRef(), table.getTitle(), table.getProduct().getName(),
@@ -430,7 +458,11 @@ public class RateTableService {
                         rule.getRelationship().getRelationshipName(), rule.getMinAge(), rule.getMaxAge(),
                         rule.getMaxCount())).toList(),
                 shown == null ? null : grid(shown, rules, shown == current),
-                history);
+                history, table.getCurrency(), table.getCoverBasis(), blank(table.getCreatedBy()));
+    }
+
+    private static String wallClock(java.time.LocalDateTime serverClock) {
+        return serverClock == null ? "" : com.nsure.common.BusinessTime.toLocal(serverClock).withNano(0).toString();
     }
 
     private RateTableViews.Grid grid(RateTableVersion version, List<LifeAssuredRule> rules, boolean current) {
@@ -547,9 +579,14 @@ public class RateTableService {
             }
             if (in.monthlyPremium() == null || in.monthlyPremium().signum() <= 0) {
                 errors.add(label + "premium must be greater than 0");
+            } else if (in.monthlyPremium().stripTrailingZeros().scale() > 2
+                    || in.monthlyPremium().compareTo(MAX_PREMIUM) > 0) {
+                errors.add(label + "premium must be an amount with at most two decimals, up to " + MAX_PREMIUM.toPlainString());
             }
             if (in.coverAmount() == null || in.coverAmount().signum() <= 0) {
                 errors.add(label + "cover amount must be greater than 0");
+            } else if (in.coverAmount().stripTrailingZeros().scale() > 2 || in.coverAmount().compareTo(MAX_COVER) > 0) {
+                errors.add(label + "cover amount must be an amount with at most two decimals, up to " + MAX_COVER.toPlainString());
             }
             if (type != null && in.ageFrom() != null && in.ageTo() != null && in.monthlyPremium() != null
                     && in.coverAmount() != null) {
@@ -647,6 +684,23 @@ public class RateTableService {
                 .getResultStream()
                 .findFirst()
                 .orElseThrow(() -> new NotFoundException("Rate table " + ref + " not found"));
+    }
+
+    /** NS-09: the one table of a plan, active or not (a plan has at most one; uk_ins_rate_table_tier). */
+    Optional<RateTable> tableOf(CoverTier tier) {
+        return em.createQuery("select t from RateTable t where t.tier.id = :tier", RateTable.class)
+                .setParameter("tier", tier.getId()).getResultStream().findFirst();
+    }
+
+    /** NS-09: the next free RT-nnnnn reference. */
+    String nextRef() {
+        int max = 0;
+        for (String ref : em.createQuery("select t.ref from RateTable t", String.class).getResultList()) {
+            if (ref != null && ref.matches("RT-[0-9]{1,9}")) {
+                max = Math.max(max, Integer.parseInt(ref.substring(3)));
+            }
+        }
+        return String.format("RT-%05d", max + 1);
     }
 
     private Optional<RateTable> activeTable(CoverTier tier) {

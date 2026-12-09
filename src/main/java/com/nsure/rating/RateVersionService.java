@@ -49,13 +49,249 @@ public class RateVersionService {
     /** NS-SH03-006: golden cases of product configurations priced from a table gate its publication. */
     private final org.springframework.beans.factory.ObjectProvider<com.nsure.portfolio.ProductRelease> releases;
 
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(RateVersionService.class);
+
+    private final RateNoticeLedger ledger;
+    private final com.nsure.integration.Outbox outbox;
+    private final com.nsure.audit.evidence.EvidenceChain evidence;
+    /** NS-10: each scheduled publication commits on its own, so one failing table never holds back the rest. */
+    private final org.springframework.transaction.support.TransactionTemplate eachRow;
+    private final String currency;
+
     public RateVersionService(RateTableService rates, ControlService controls, PlatformSecurityContext security,
-            EntityManager em, org.springframework.beans.factory.ObjectProvider<com.nsure.portfolio.ProductRelease> releases) {
+            EntityManager em, org.springframework.beans.factory.ObjectProvider<com.nsure.portfolio.ProductRelease> releases,
+            RateNoticeLedger ledger, com.nsure.integration.Outbox outbox, com.nsure.audit.evidence.EvidenceChain evidence,
+            org.springframework.transaction.PlatformTransactionManager transactions,
+            @org.springframework.beans.factory.annotation.Value("${nsure.insurer.currency:BWP}") String currency) {
         this.releases = releases;
         this.rates = rates;
         this.controls = controls;
         this.security = security;
         this.em = em;
+        this.ledger = ledger;
+        this.outbox = outbox;
+        this.evidence = evidence;
+        this.eachRow = new org.springframework.transaction.support.TransactionTemplate(transactions);
+        this.eachRow.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        this.currency = currency == null || currency.isBlank() ? "BWP" : currency.trim().toUpperCase(java.util.Locale.ROOT);
+    }
+
+    // ── creation (NS-09) ────────────────────────────────────────────────────────────────────────────────
+
+    /**
+     * NS-09: a new rate table for an existing product plan and its first DRAFT, in one transaction. One table per plan;
+     * the currency is the installation's; the main insured rows must be priced for the declared cover basis; life types
+     * come from the plan's life assured rules; bands may not overlap. Rows come as a grid or as the canonical CSV (the
+     * import format, whose product and plan columns must name this plan). Nothing is live until the draft is approved.
+     */
+    @Transactional
+    public RateTableViews.Detail create(RateTableViews.Create body) {
+        AppUser actor = actor("CREATE_RATE_TABLE");
+        if (body == null) {
+            throw new IllegalArgumentException("Send the product, plan, cover basis and rates of the new table.");
+        }
+        String productName = body.product() == null ? "" : body.product().trim();
+        String planName = body.plan() == null ? "" : body.plan().trim();
+        if (productName.isEmpty()) {
+            throw new com.nsure.common.exception.InvalidFieldException("product", "Choose the product the table prices.");
+        }
+        com.nsure.portfolio.InsuranceProduct product = em.createQuery(
+                        "select p from InsuranceProduct p where p.name = :name", com.nsure.portfolio.InsuranceProduct.class)
+                .setParameter("name", productName).getResultStream().findFirst()
+                .orElseThrow(() -> new com.nsure.common.exception.InvalidFieldException("product", "Product "
+                        + productName + " does not exist. Release the product first; its plans can then be rate-priced."));
+        if (planName.isEmpty()) {
+            throw new com.nsure.common.exception.InvalidFieldException("plan", "Choose the plan the table prices.");
+        }
+        CoverTier tier = em.createQuery("select t from CoverTier t where t.product = :p and t.name = :name", CoverTier.class)
+                .setParameter("p", product).setParameter("name", planName).getResultStream().findFirst()
+                .orElseThrow(() -> new com.nsure.common.exception.InvalidFieldException("plan", productName
+                        + " has no plan " + planName + "."));
+        String money = body.currency() == null || body.currency().isBlank() ? currency
+                : body.currency().trim().toUpperCase(java.util.Locale.ROOT);
+        if (!currency.equals(money)) {
+            throw new com.nsure.common.exception.InvalidFieldException("currency", "This installation prices in "
+                    + currency + "; a rate table in " + money + " cannot be used.");
+        }
+        BigDecimal basis = body.coverBasis();
+        if (basis == null || basis.signum() <= 0 || basis.stripTrailingZeros().scale() > 2) {
+            throw new com.nsure.common.exception.InvalidFieldException("coverBasis", "Enter the main insured cover the"
+                    + " rates are priced for, for example 25000.");
+        }
+        // Serialise creation per plan; the unique tier constraint is the backstop across nodes.
+        em.lock(tier, jakarta.persistence.LockModeType.PESSIMISTIC_WRITE);
+        rates.tableOf(tier).ifPresent(existing -> {
+            throw new ConflictException(productName + " – " + planName + " already has rate table " + existing.getRef()
+                    + ". Change its rates with a new version instead.");
+        });
+        List<RateTableViews.RowInput> rows;
+        String source;
+        if (body.csv() != null && !body.csv().isBlank()) {
+            if (body.rows() != null && !body.rows().isEmpty()) {
+                throw new IllegalArgumentException("Send the rates either as rows or as a CSV file, not both.");
+            }
+            List<String> issues = new ArrayList<>(foreignRows(body.csv(), productName, planName));
+            rows = parse(body.csv(), issues);
+            if (!issues.isEmpty()) {
+                throw new IllegalArgumentException(String.join("\n", issues));
+            }
+            source = "IMPORT";
+        } else {
+            rows = body.rows() == null ? List.of() : body.rows();
+            source = "MANUAL";
+        }
+        RateTable table = new RateTable(rates.nextRef(), product, tier, money, basis.setScale(2, RoundingMode.HALF_UP),
+                actor.getUsername());
+        List<RateTableService.Row> valid = rates.validate(table, rates.rules(tier), rows);
+        List<String> offBasis = valid.stream().filter(r -> r.lifeType().isSelfRelationship())
+                .filter(r -> r.cover().compareTo(basis) != 0)
+                .map(r -> r.lifeType().getRelationshipName() + " " + r.ageFrom() + "–" + r.ageTo() + ": cover "
+                        + r.cover().toPlainString())
+                .toList();
+        if (!offBasis.isEmpty()) {
+            throw new IllegalArgumentException("Main insured rows must be priced for the cover basis "
+                    + basis.stripTrailingZeros().toPlainString() + ":\n" + String.join("\n", offBasis));
+        }
+        try {
+            em.persist(table);
+            em.flush();
+        } catch (jakarta.persistence.PersistenceException clash) {
+            throw new ConflictException(productName + " – " + planName + " was given a rate table at the same time."
+                    + " Reload to see it.");
+        }
+        RateTableViews.Detail detail = rates.saveDraft(table.getRef(), new RateTableViews.GridSave(null, rows), source);
+        evidence.record(actor.getUsername(), "Created rate table", "Rate table", table.getRef(), table.getTitle()
+                + ", " + money + ", cover basis " + basis.stripTrailingZeros().toPlainString() + ", draft v1 ("
+                + rows.size() + " rows, " + source.toLowerCase(java.util.Locale.ROOT) + ")");
+        return detail;
+    }
+
+    // ── notice evidence and exceptions (NS-10) ──────────────────────────────────────────────────────────
+
+    /**
+     * NS-10: records the written notice of a re-rate against the version's current rates. The server stamps who and
+     * when; the issue date (default today) may not be after today, before the rates were written, or older than the
+     * recording window. One notice per set of rates and per evidence reference; it can never be changed.
+     */
+    @Transactional
+    public RateTableViews.Detail recordNotice(String ref, int versionNo, String evidenceRef, String channel,
+            LocalDate issuedOn) {
+        AppUser actor = actor("UPDATE_RATE_TABLE");
+        RateTable table = lock(rates.table(ref));
+        RateTableVersion version = version(table, versionNo);
+        if (!version.isEditable() && !RateTableVersion.PENDING_APPROVAL.equals(version.getStatus())) {
+            throw new IllegalArgumentException(version.getLabel() + " is " + version.getStatus()
+                    + "; notice is recorded before approval.");
+        }
+        if (rates.currentVersion(table).isEmpty()) {
+            throw new IllegalArgumentException(version.getLabel() + " is the table's first version, not a re-rate;"
+                    + " it needs no notice to policyholders.");
+        }
+        String evidenceText = evidenceRef == null ? "" : evidenceRef.trim();
+        if (evidenceText.length() < 3 || evidenceText.length() > 60) {
+            throw new com.nsure.common.exception.InvalidFieldException("evidenceRef", "Enter the reference of the notice"
+                    + " sent (the letter, mailing batch or message reference), 3 to 60 characters.");
+        }
+        String via = channel == null || channel.isBlank() ? "LETTER" : channel.trim().toUpperCase(java.util.Locale.ROOT);
+        if (!RateNotice.CHANNELS.contains(via)) {
+            throw new com.nsure.common.exception.InvalidFieldException("channel", "Channel must be one of "
+                    + String.join(", ", new java.util.TreeSet<>(RateNotice.CHANNELS)) + ".");
+        }
+        LocalDate today = com.nsure.common.BusinessTime.today();
+        LocalDate issued = issuedOn == null ? today : issuedOn;
+        if (issued.isAfter(today)) {
+            throw new com.nsure.common.exception.InvalidFieldException("issuedOn", "A notice cannot be dated after today ("
+                    + today + ").");
+        }
+        LocalDate written = RateNoticeLedger.contentDate(version);
+        if (issued.isBefore(written)) {
+            throw new com.nsure.common.exception.InvalidFieldException("issuedOn", "A notice dated " + issued
+                    + " predates the rates it gives notice of: " + version.getLabel() + " was last written on " + written
+                    + ".");
+        }
+        int window = ledger.recordWindowDays();
+        if (issued.isBefore(today.minusDays(window))) {
+            throw new com.nsure.common.exception.InvalidFieldException("issuedOn", "A notice must be recorded within "
+                    + window + " days of being issued; one dated " + issued + " is too old to record now.");
+        }
+        String hash = RateNoticeLedger.contentHash(rates.items(version));
+        ledger.notice(version, hash).ifPresent(existing -> {
+            throw new ConflictException("Notice " + existing.getEvidenceRef() + " (issued " + existing.getIssuedOn()
+                    + ") is already recorded for these rates. A recorded notice cannot be changed.");
+        });
+        List<String> reused = em.createQuery("select concat(n.version.rateTable.ref, '-v', n.version.versionNo)"
+                        + " from RateNotice n where lower(n.evidenceRef) = :e", String.class)
+                .setParameter("e", evidenceText.toLowerCase(java.util.Locale.ROOT)).getResultList();
+        if (!reused.isEmpty()) {
+            throw new ConflictException("Evidence " + evidenceText + " is already the notice for " + reused.get(0)
+                    + "; each re-rate needs its own notice.");
+        }
+        RateNotice notice = new RateNotice(version, hash, evidenceText, via, issued, actor.getUsername(), actor.getId());
+        em.persist(notice);
+        em.flush();
+        evidence.record(actor.getUsername(), "Recorded re-rate notice", "Rate table", table.getRef(),
+                version.getLabel() + ": " + via + " " + evidenceText + " issued " + issued);
+        return rates.detail(table, rates.versions(table), version);
+    }
+
+    /** NS-10: asks for an exception to the notice period for a submitted re-rate, with a reason (rate.write or rate.publish). */
+    @Transactional
+    public RateTableViews.Detail requestNoticeException(String ref, int versionNo, String reason) {
+        AppUser actor = security.authenticatedUser();
+        if (!actor.hasPermissionTo("PUBLISH_RATE_TABLE")) {
+            actor.validateHasPermissionTo("UPDATE_RATE_TABLE");
+        }
+        RateTable table = lock(rates.table(ref));
+        RateTableVersion version = version(table, versionNo);
+        if (!RateTableVersion.PENDING_APPROVAL.equals(version.getStatus())) {
+            throw new IllegalArgumentException("A notice exception is requested for a submitted version; "
+                    + version.getLabel() + " is " + version.getStatus() + ".");
+        }
+        if (rates.currentVersion(table).isEmpty()) {
+            throw new IllegalArgumentException(version.getLabel() + " is not a re-rate; it needs no notice.");
+        }
+        String why = required(reason, "why the notice period cannot be given");
+        if (why.length() < 10) {
+            throw new IllegalArgumentException("Explain the exception in a sentence (at least 10 characters).");
+        }
+        String hash = RateNoticeLedger.contentHash(rates.items(version));
+        ledger.liveException(version, hash).ifPresent(existing -> {
+            throw new ConflictException("Exception #" + existing.getId() + " is already "
+                    + existing.getStatus().toLowerCase(java.util.Locale.ROOT) + " for these rates.");
+        });
+        RateNoticeException exception = new RateNoticeException(version, hash, why, actor.getUsername());
+        em.persist(exception);
+        em.flush();
+        evidence.record(actor.getUsername(), "Requested re-rate notice exception", "Rate table", table.getRef(),
+                version.getLabel() + " (#" + exception.getId() + "): " + why);
+        return rates.detail(table, rates.versions(table), version);
+    }
+
+    /**
+     * NS-10: Compliance (APPROVE_RATE_NOTICE_EXCEPTION) decides a requested exception, with a note. The decider is
+     * neither the requester nor the version's author or submitter; the version approver must be someone else again.
+     */
+    @Transactional
+    public RateTableViews.Detail decideNoticeException(String ref, int versionNo, boolean approve, String note) {
+        AppUser actor = actor("APPROVE_RATE_NOTICE_EXCEPTION");
+        RateTable table = lock(rates.table(ref));
+        RateTableVersion version = version(table, versionNo);
+        String hash = RateNoticeLedger.contentHash(rates.items(version));
+        RateNoticeException exception = ledger.liveException(version, hash)
+                .filter(e -> RateNoticeException.REQUESTED.equals(e.getStatus()))
+                .orElseThrow(() -> new NotFoundException("No notice exception is waiting for " + version.getLabel()));
+        if (actor.getUsername().equalsIgnoreCase(exception.getRequestedBy())) {
+            throw new NoAuthorizationException("You requested this notice exception, so someone else must decide it.");
+        }
+        if (RateNoticeLedger.authored(actor, version)) {
+            throw new NoAuthorizationException("You authored or submitted " + version.getLabel()
+                    + ", so you cannot decide its notice exception.");
+        }
+        String why = required(note, "the reason for your decision");
+        exception.decide(approve, actor.getUsername(), why);
+        evidence.record(actor.getUsername(), approve ? "Approved re-rate notice exception" : "Rejected re-rate notice exception",
+                "Rate table", table.getRef(), version.getLabel() + " (#" + exception.getId() + "): " + why);
+        return rates.detail(table, rates.versions(table), version);
     }
 
     // ── workflow ────────────────────────────────────────────────────────────────────────────────────────
@@ -78,29 +314,39 @@ public class RateVersionService {
     }
 
     /**
-     * PENDING_APPROVAL → SCHEDULED, or PUBLISHED when effective today (rate.publish). Four-eyes: the author may not
-     * publish their own version unless the control is off or they hold the break-glass PUBLISH_OWN_RATE_TABLE and give
-     * a reason (E-24). V9 band completeness is an error here (E-22). A re-rate needs notice: effective from no earlier
-     * than notice issued + rate.notice_days, or an override reason (E-26, Tap Cover TC-29).
+     * PENDING_APPROVAL → SCHEDULED, or PUBLISHED when effective today (rate.publish). Four-eyes (E-24, NS-11): neither
+     * the author nor the submitter may approve, unless the control is off or they hold the break-glass
+     * PUBLISH_OWN_RATE_TABLE and give a reason. V9 band completeness is an error here (E-22). A re-rate (NS-10) needs
+     * the notice recorded for these exact rates, effective no earlier than its issue date + rate.notice_days; only an
+     * exception approved by Compliance for these rates allows an earlier date. A notice date typed at approval is
+     * refused: the approval relies on the recorded evidence alone.
      */
     @Transactional
     public RateTableViews.Detail approve(String ref, int versionNo, LocalDate effectiveFrom, LocalDate noticeIssuedAt,
             String overrideReason) {
         AppUser actor = actor("PUBLISH_RATE_TABLE");
-        RateTable table = rates.table(ref);
+        if (noticeIssuedAt != null) {
+            throw new com.nsure.common.exception.InvalidFieldException("noticeIssuedAt", "A notice date typed at"
+                    + " approval is not accepted. Record the notice and its evidence on the version first"
+                    + " (POST /admin/rate-tables/" + ref + "/versions/" + versionNo + "/notice).");
+        }
+        RateTable table = lock(rates.table(ref));
         RateTableVersion version = version(table, versionNo);
         if (!RateTableVersion.PENDING_APPROVAL.equals(version.getStatus())) {
             throw new IllegalArgumentException("Only a submitted version can be approved. " + version.getLabel()
                     + " is " + version.getStatus() + ".");
         }
         String reason = overrideReason == null ? "" : overrideReason.trim();
-        if (controls.isEnabled(ControlKey.RATE_FOUR_EYES.key())
-                && actor.getUsername().equalsIgnoreCase(version.getCreatedBy())
-                && !(actor.hasPermissionTo("PUBLISH_OWN_RATE_TABLE") && !reason.isEmpty())) {
-            throw new NoAuthorizationException("You authored this rate version, so you cannot also publish it. "
-                    + "A second approver must action it.");
+        boolean breakGlass = false;
+        if (ledger.fourEyes() && RateNoticeLedger.authored(actor, version)) {
+            if (!(actor.hasPermissionTo("PUBLISH_OWN_RATE_TABLE") && !reason.isEmpty())) {
+                throw new NoAuthorizationException("You authored this rate version, so you cannot also publish it. "
+                        + "A second approver must action it.");
+            }
+            breakGlass = true;
         }
-        List<String> gaps = rates.gaps(rates.items(version), rates.rules(table.getTier()));
+        List<RateTableItem> items = rates.items(version);
+        List<String> gaps = rates.gaps(items, rates.rules(table.getTier()));
         if (!gaps.isEmpty()) {
             throw new IllegalArgumentException("A version with gaps cannot be published:\n" + String.join("\n", gaps));
         }
@@ -110,33 +356,61 @@ public class RateVersionService {
             throw new IllegalArgumentException(version.getLabel() + " changes validated golden results. Approve a"
                     + " revised baseline for each before publishing:\n" + String.join("\n", golden));
         }
+        if (!reason.isEmpty() && !breakGlass) {
+            throw new com.nsure.common.exception.InvalidFieldException("overrideReason", "An override reason is only"
+                    + " for a break-glass self-publish. A shorter notice period needs a notice exception approved by"
+                    + " Compliance.");
+        }
         LocalDate today = com.nsure.common.BusinessTime.today();
         LocalDate effective = effectiveFrom == null ? today : effectiveFrom;
         if (effective.isBefore(today)) {
             throw new IllegalArgumentException("The effective date cannot be in the past.");
         }
         boolean reRate = rates.currentVersion(table).isPresent();
+        RateNotice notice = null;
+        Integer days = null;
+        Long exceptionId = null;
         String override = null;
         if (reRate) {
-            int days = controls.valueOf(ControlKey.RATE_NOTICE_DAYS.key()).intValue();
-            boolean enough = noticeIssuedAt != null && !effective.isBefore(noticeIssuedAt.plusDays(days));
+            days = ledger.noticeDays();
+            String hash = RateNoticeLedger.contentHash(items);
+            Optional<RateNotice> recorded = ledger.notice(version, hash);
+            notice = recorded.orElse(null);
+            LocalDate due = recorded.map(n -> n.getIssuedOn().plusDays(ledger.noticeDays())).orElse(null);
+            boolean enough = due != null && !effective.isBefore(due);
             if (!enough) {
-                String message = "A re-rate needs " + days + " days' written notice: effective from " + effective
-                        + (noticeIssuedAt == null ? " with no notice issued"
-                                : " is before " + noticeIssuedAt.plusDays(days) + " (notice issued " + noticeIssuedAt + ")")
-                        + ". Set a later date or give an override reason.";
-                if (reason.isEmpty()) {
-                    throw new ConflictException(message);
+                Optional<RateNoticeException> exception = ledger.approvedException(version, hash);
+                if (exception.isEmpty()) {
+                    throw new ConflictException("A re-rate needs " + days + " days' written notice: "
+                            + (due == null ? "no notice is recorded for these rates"
+                                    : "effective from " + effective + " is before " + due + " (notice "
+                                            + notice.getEvidenceRef() + " issued " + notice.getIssuedOn() + ")")
+                            + ". Record the notice and choose " + (due == null ? "a date " + days + " days after it"
+                                    : due + " or later") + ", or have a notice exception approved by Compliance.");
                 }
-                override = "Notice override: " + reason;
+                if (actor.getUsername().equalsIgnoreCase(exception.get().getDecidedBy())) {
+                    throw new NoAuthorizationException("You approved the notice exception for " + version.getLabel()
+                            + ", so someone else must approve the version.");
+                }
+                exceptionId = exception.get().getId();
+                override = "Notice exception #" + exceptionId + " approved by " + exception.get().getDecidedBy() + ": "
+                        + exception.get().getReason();
             }
         }
-        if (!reason.isEmpty() && actor.getUsername().equalsIgnoreCase(version.getCreatedBy())) {
+        if (breakGlass) {
             override = (override == null ? "" : override + " · ") + "Self-publish (break-glass): " + reason;
         }
-        version.approve(actor.getUsername(), effective, noticeIssuedAt, override);
+        if (override != null && override.length() > 500) {
+            override = override.substring(0, 497) + "…";
+        }
+        version.approve(actor.getUsername(), effective, notice, days, exceptionId, override);
+        evidence.record(actor.getUsername(), "Approved rate version", "Rate table", table.getRef(),
+                version.getLabel() + " effective " + effective + (notice == null ? "" : ", notice "
+                        + notice.getEvidenceRef() + " issued " + notice.getIssuedOn())
+                        + (exceptionId == null ? "" : ", notice exception #" + exceptionId)
+                        + (breakGlass ? ", break-glass self-publish" : ""));
         if (!effective.isAfter(today)) {
-            publish(table, version, effective);
+            publish(table, version, today, actor.getUsername());
         }
         return rates.detail(table, rates.versions(table), version);
     }
@@ -167,26 +441,135 @@ public class RateVersionService {
         return rates.detail(table, rates.versions(table), version);
     }
 
-    /** Daily (E-25): publishes every SCHEDULED version whose effective date has arrived. */
+    /**
+     * Daily (E-25, NS-10): publishes every SCHEDULED version whose effective date has arrived on the insurer's business
+     * calendar ({@code nsure.business.time-zone}, Africa/Gaborone). Each version is published in its own transaction
+     * under a lock on its table and re-checked there (still scheduled, due, approved by someone other than its author,
+     * no gaps, notice or exception still matching its rates). A rerun, or a second node, finds it already published and
+     * does nothing; a version that fails stays SCHEDULED for the next run, and the run reports the failure.
+     */
     @Scheduled(cron = "${nsure.rating.publish-cron:0 5 0 * * *}")
-    @Transactional
     public List<String> publishDue() {
-        List<String> published = new ArrayList<>();
-        for (RateTableVersion version : em.createQuery("select v from RateTableVersion v where v.status = :status"
-                        + " and v.effectiveFrom <= :today", RateTableVersion.class)
+        return publishDue(com.nsure.common.BusinessTime.today());
+    }
+
+    /** Publishes what is due on {@code businessDay}; the scheduled run passes the business date of today. */
+    public List<String> publishDue(LocalDate businessDay) {
+        if (businessDay == null) {
+            throw new IllegalArgumentException("The business date to publish for is required.");
+        }
+        List<Long> due = eachRow.execute(status -> em.createQuery("select v.id from RateTableVersion v where"
+                        + " v.status = :status and v.effectiveFrom <= :day order by v.effectiveFrom, v.id", Long.class)
                 .setParameter("status", RateTableVersion.SCHEDULED)
-                .setParameter("today", com.nsure.common.BusinessTime.today())
-                .getResultList()) {
-            publish(version.getRateTable(), version, version.getEffectiveFrom());
-            published.add(version.getLabel());
+                .setParameter("day", businessDay)
+                .getResultList());
+        List<String> published = new ArrayList<>();
+        List<String> failed = new ArrayList<>();
+        for (Long id : due == null ? List.<Long>of() : due) {
+            try {
+                String label = eachRow.execute(status -> publishScheduled(id, businessDay));
+                if (label != null) {
+                    published.add(label);
+                }
+            } catch (RuntimeException ex) {
+                LOG.warn("Rate version {} not published on {}; it stays scheduled: {}", id, businessDay, ex.getMessage());
+                failed.add("version " + id + ": " + ex.getMessage());
+            }
+        }
+        if (!failed.isEmpty()) {
+            throw new IllegalStateException("Rate publication on " + businessDay + ": " + published.size()
+                    + " published, " + failed.size() + " left scheduled for retry.\n" + String.join("\n", failed));
         }
         return published;
     }
 
-    private void publish(RateTable table, RateTableVersion version, LocalDate on) {
+    /** One due version, under its table's lock. Null when there is nothing (left) to do. */
+    private String publishScheduled(Long versionId, LocalDate businessDay) {
+        RateTableVersion version = em.find(RateTableVersion.class, versionId);
+        if (version == null) {
+            return null;
+        }
+        RateTable table = lock(version.getRateTable());
+        em.refresh(version);
+        if (!RateTableVersion.SCHEDULED.equals(version.getStatus()) || version.getEffectiveFrom() == null
+                || version.getEffectiveFrom().isAfter(businessDay)) {
+            return null;
+        }
+        List<String> problems = eligibility(table, version);
+        if (!problems.isEmpty()) {
+            throw new IllegalStateException(version.getLabel() + " is no longer eligible: " + String.join("; ", problems)
+                    + ". Cancel it, or correct and approve it again.");
+        }
+        publish(table, version, businessDay, "system");
+        return version.getLabel();
+    }
+
+    /** The approval a scheduled version rests on, re-checked at publication (jobs never approve or bypass anything). */
+    private List<String> eligibility(RateTable table, RateTableVersion version) {
+        List<String> problems = new ArrayList<>();
+        if (version.getApprovedBy() == null || version.getApprovedAt() == null) {
+            problems.add("it has no recorded approval");
+        } else if (ledger.fourEyes() && (version.getApprovedBy().equalsIgnoreCase(String.valueOf(version.getCreatedBy()))
+                || version.getApprovedBy().equalsIgnoreCase(String.valueOf(version.getSubmittedBy())))
+                && (version.getOverrideReason() == null || !version.getOverrideReason().contains("Self-publish (break-glass)"))) {
+            problems.add("it was approved by its own author");
+        }
+        List<RateTableItem> items = rates.items(version);
+        List<String> gaps = rates.gaps(items, rates.rules(table.getTier()));
+        if (!gaps.isEmpty()) {
+            problems.add("its rates have gaps (" + gaps.get(0) + ")");
+        }
+        boolean reRate = rates.currentVersion(table).filter(live -> live != version).isPresent();
+        if (reRate) {
+            String hash = RateNoticeLedger.contentHash(items);
+            if (version.getNoticeExceptionId() != null) {
+                RateNoticeException exception = em.find(RateNoticeException.class, version.getNoticeExceptionId());
+                if (exception == null || !RateNoticeException.APPROVED.equals(exception.getStatus())
+                        || !exception.getContentHash().equals(hash)) {
+                    problems.add("its notice exception no longer matches its rates");
+                }
+            } else {
+                RateNotice notice = version.getNoticeId() == null ? null : em.find(RateNotice.class, version.getNoticeId());
+                int days = version.getNoticeDays() == null ? ledger.noticeDays() : version.getNoticeDays();
+                if (notice == null || !notice.getContentHash().equals(hash)) {
+                    problems.add("no recorded notice matches its rates");
+                } else if (version.getEffectiveFrom().isBefore(notice.getIssuedOn().plusDays(days))) {
+                    problems.add("its effective date is inside the " + days + "-day notice period");
+                }
+            }
+        }
+        return problems;
+    }
+
+    /**
+     * Makes an approved version live, once: the live version is closed and the event carries the version's unique key
+     * (the database refuses a second). Existing policies keep their premiums; only new business is priced from it.
+     */
+    private void publish(RateTable table, RateTableVersion version, LocalDate on, String actor) {
+        String key = "rate-version-published:" + version.getLabel();
         rates.currentVersion(table).filter(live -> live != version).ifPresent(live -> live.close(on));
         em.flush();
-        version.publish(on);
+        version.publish(on, key);
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("eventKey", key);
+        data.put("rateTable", table.getRef());
+        data.put("version", version.getLabel());
+        data.put("product", table.getProduct().getName());
+        data.put("plan", table.getTier().getName());
+        data.put("effectiveFrom", on.toString());
+        data.put("approvedBy", version.getApprovedBy());
+        data.put("noticeId", version.getNoticeId());
+        data.put("noticeExceptionId", version.getNoticeExceptionId());
+        outbox.publish(com.nsure.integration.Events.RATE_VERSION_PUBLISHED, version.getLabel(), data, actor);
+        evidence.record(actor, "Published rate version", "Rate table", table.getRef(), version.getLabel()
+                + " live from " + on + " (approved by " + version.getApprovedBy() + ")");
+        em.flush();
+    }
+
+    /** Serialises every change to a table's versions (approval, notice, publication) across requests and nodes. */
+    private RateTable lock(RateTable table) {
+        em.lock(table, jakarta.persistence.LockModeType.PESSIMISTIC_WRITE);
+        return table;
     }
 
     // ── analysis ────────────────────────────────────────────────────────────────────────────────────────
@@ -287,7 +670,7 @@ public class RateVersionService {
     public ImportDryRun importDryRun(String ref, String csv) {
         actor("UPDATE_RATE_TABLE");
         RateTable table = rates.table(ref);
-        List<String> issues = new ArrayList<>();
+        List<String> issues = new ArrayList<>(foreignRows(csv, table.getProduct().getName(), table.getTier().getName()));
         List<RateTableViews.RowInput> rows = parse(csv, issues);
         if (issues.isEmpty()) {
             try {
@@ -309,7 +692,8 @@ public class RateVersionService {
         if (dryRunToken == null || !dryRunToken.equals(token(csv))) {
             throw new ConflictException("The file changed since its dry run. Run the import again to see the new diff.");
         }
-        List<String> issues = new ArrayList<>();
+        RateTable table = rates.table(ref);
+        List<String> issues = new ArrayList<>(foreignRows(csv, table.getProduct().getName(), table.getTier().getName()));
         List<RateTableViews.RowInput> rows = parse(csv, issues);
         if (!issues.isEmpty()) {
             throw new IllegalArgumentException(String.join("\n", issues));
@@ -469,6 +853,29 @@ public class RateVersionService {
             issues.add("The file has no rate rows.");
         }
         return rows;
+    }
+
+    /** NS-09: rows of the canonical CSV whose product_code or plan name another plan, by line number. */
+    private static List<String> foreignRows(String csv, String product, String plan) {
+        List<String> issues = new ArrayList<>();
+        if (csv == null) {
+            return issues;
+        }
+        String[] lines = csv.replace("\r", "").split("\n");
+        int start = lines.length > 0 && lines[0].trim().toLowerCase().startsWith("product_code") ? 1 : 0;
+        for (int i = start; i < lines.length; i++) {
+            String[] cells = lines[i].trim().split(",", -1);
+            if (cells.length != 7) {
+                continue;
+            }
+            String rowProduct = unquote(cells[0]);
+            String rowPlan = unquote(cells[1]);
+            if (!rowProduct.equalsIgnoreCase(product) || !rowPlan.equalsIgnoreCase(plan)) {
+                issues.add("Line " + (i + 1) + ": the row is for " + rowProduct + " – " + rowPlan + ", not " + product
+                        + " – " + plan + ".");
+            }
+        }
+        return issues;
     }
 
     private RateTableVersion version(RateTable table, int versionNo) {
