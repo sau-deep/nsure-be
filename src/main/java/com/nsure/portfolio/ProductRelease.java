@@ -86,10 +86,25 @@ public class ProductRelease {
             LocalDateTime proposedAt, String approvedBy, LocalDateTime approvedAt, String result, String actual) {
     }
 
+    /**
+     * The release checklist as the signed-in user sees it. {@code version} is the content version (a lifecycle step
+     * never changes it, NS-08); {@code stage} is where the release is (draft, review, approved, released); {@code
+     * passed} is whether the next step's blocking items pass; {@code missing} lists what that step still needs; {@code
+     * actions} are the steps of this stage and {@code permittedActions} those this user may take now, with the reasons
+     * for the others in {@code blockedActions} (NS-04/NS-05). {@code planChange} compares the plan on sale with what
+     * the release would put on sale (NS-02).
+     */
     public record ChecklistView(String configRef, int version, String status, boolean passed, List<CheckItem> items,
             JsonNode manifest, String manifestChecksum, boolean manifestFrozen, boolean manifestMatches,
             List<GoldenCaseView> goldenCases, List<ProductRules.RuleDef> ruleCatalog, List<String> actions,
-            ReleaseSignOffControl.Status signOffs) {
+            ReleaseSignOffControl.Status signOffs, String stage, boolean readyToApprove, boolean readyToActivate,
+            List<String> missing, List<String> permittedActions, Map<String, List<String>> blockedActions,
+            PlanChangeControl.PlanChange planChange) {
+    }
+
+    /** A rate table a configuration may be priced from, with the cover its published rates were priced for. */
+    public record RateTableOption(String ref, String title, String product, String plan, String version,
+            List<BigDecimal> coverBasis, boolean active) {
     }
 
     private final EntityManager em;
@@ -135,12 +150,15 @@ public class ProductRelease {
      * the sign-offs. While it is on, the separation rules themselves cannot be configured away.
      */
     private boolean releaseSignOffs = true;
+    /** Nsure 02 / NS-02: the plan on sale changes only as a reviewed, recorded revision. */
+    private PlanChangeControl planChanges;
 
     @org.springframework.beans.factory.annotation.Autowired
-    void productControls(ProductControls controls, ReleaseSignOffControl signOffControl,
+    void productControls(ProductControls controls, ReleaseSignOffControl signOffControl, PlanChangeControl planChanges,
             @Value("${nsure.product.release-signoffs:true}") boolean releaseSignOffs) {
         this.controls = controls;
         this.signOffControl = signOffControl;
+        this.planChanges = planChanges;
         this.releaseSignOffs = releaseSignOffs;
     }
 
@@ -238,6 +256,149 @@ public class ProductRelease {
         }
     }
 
+    /**
+     * Nsure 02 (NS-07, NS-02, NS-06): what a save must be consistent with, checked when it is saved rather than only at
+     * release. The catalogue product exists; a rate table belongs to the product and plan the configuration is sold
+     * as, and its published rates were priced for the cover it offers; the effective date is a date, and a new or
+     * changed one is not before today's business date.
+     */
+    void validateForSave(ProductConfiguration row, String previousEffective) {
+        LocalDate effective = date(row.getEffectiveOn());
+        if (effective == null) {
+            throw new com.nsure.common.exception.InvalidFieldException("effective",
+                    "Effective date must be a date like " + com.nsure.common.BusinessTime.today() + ".");
+        }
+        row.setEffectiveOn(effective.toString());
+        if (!effective.toString().equals(previousEffective)
+                && effective.isBefore(com.nsure.common.BusinessTime.today())) {
+            throw new com.nsure.common.exception.InvalidFieldException("effective", "Effective date " + effective
+                    + " is in the past. Choose " + com.nsure.common.BusinessTime.today() + " or later.");
+        }
+        validateTarget(row);
+    }
+
+    /** The catalogue product, plan and rate table of a configuration belong together (NS-07, NS-02). */
+    void validateTarget(ProductConfiguration row) {
+        Optional<InsuranceProduct> product = product(targetProduct(row));
+        if (row.getCatalogueProduct() != null && product.isEmpty()) {
+            throw new com.nsure.common.exception.InvalidFieldException("catalogueProduct", "Catalogue product "
+                    + row.getCatalogueProduct() + " does not exist. Leave it empty to release a new product named "
+                    + row.getName() + ".");
+        }
+        if (row.getRateTableRef() == null) {
+            return;
+        }
+        Optional<RateTable> table = rateTable(row.getRateTableRef());
+        if (table.isEmpty()) {
+            throw new com.nsure.common.exception.InvalidFieldException("rateTableRef", "Rate table "
+                    + row.getRateTableRef() + " does not exist.");
+        }
+        if (!table.get().getProduct().getName().equals(targetProduct(row))
+                || !table.get().getTier().getName().equals(planName(row))) {
+            String own = product.flatMap(p -> tier(p, planName(row))).flatMap(planChanges::rateTableFor)
+                    .map(t -> " " + targetProduct(row) + " – " + planName(row) + " is priced from " + t.getRef() + ".")
+                    .orElse(" " + targetProduct(row) + " – " + planName(row) + " has no rate table of its own;"
+                            + " leave the rate table empty to sell it at the flat premium.");
+            throw new com.nsure.common.exception.InvalidFieldException("rateTableRef", "Rate table "
+                    + row.getRateTableRef() + " is for " + table.get().getTitle() + ", not " + targetProduct(row)
+                    + " – " + planName(row) + "." + own);
+        }
+        Optional<RateTableVersion> live = published(table.get());
+        if (live.isPresent()) {
+            List<BigDecimal> basis = planChanges.coverBasis(live.get());
+            if (!PlanChangeControl.pricedFor(basis, row.getCoverAmount())) {
+                throw new com.nsure.common.exception.InvalidFieldException("cover", coverBasisProblem(row,
+                        live.get(), basis));
+            }
+        }
+    }
+
+    private String coverBasisProblem(ProductConfiguration row, RateTableVersion version, List<BigDecimal> basis) {
+        return "Rate table " + row.getRateTableRef() + " " + version.getLabel() + " is priced for main insured cover of "
+                + PlanChangeControl.basisText(basis) + "; this configuration offers "
+                + Money.display(BigDecimal.valueOf(row.getCoverAmount())) + ". Keep the cover at "
+                + PlanChangeControl.basisText(basis) + ", or have an actuary publish a rate version priced for "
+                + Money.display(BigDecimal.valueOf(row.getCoverAmount())) + ".";
+    }
+
+    /**
+     * NS-02, the other path that changes a plan: an edit through the plan screen (UPDATE_TIER) keeps a rate-priced
+     * plan's cover at what its published rates were priced for.
+     */
+    void requirePlanEditPriced(CoverTier tier, int cover) {
+        if (tier == null || tier.getId() == null) {
+            return;
+        }
+        Optional<RateTableVersion> live = planChanges.rateTableFor(tier).flatMap(this::published);
+        if (live.isPresent()) {
+            List<BigDecimal> basis = planChanges.coverBasis(live.get());
+            if (!PlanChangeControl.pricedFor(basis, cover)) {
+                throw new IllegalArgumentException(tier.getProduct().getName() + " – " + tier.getName()
+                        + " is priced from " + live.get().getRateTable().getRef() + " " + live.get().getLabel()
+                        + " for cover of " + PlanChangeControl.basisText(basis) + "; it cannot sell "
+                        + Money.display(BigDecimal.valueOf(cover)) + " at those rates. Publish a rate version priced"
+                        + " for the new cover first.");
+            }
+        }
+    }
+
+    /** The plan's terms after a direct edit, kept as its next revision (issued policies keep theirs). */
+    void recordPlanEdit(CoverTier tier, String actor) {
+        Optional<RateTable> table = planChanges.rateTableFor(tier);
+        Optional<RateTableVersion> live = table.flatMap(this::published);
+        planChanges.recordRevision(tier, new PlanChangeControl.Terms(tier.getCoverAmount(), tier.getPremium(),
+                tier.getPremiumFrequency(), table.map(RateTable::getRef).orElse(null),
+                live.map(RateTableVersion::getLabel).orElse(null), List.of()), "PLAN_EDIT", null, null, null,
+                "Plan edited: cover " + tier.getCoverAmount() + ", premium " + tier.getPremium(), actor);
+    }
+
+    /**
+     * The rate tables a configuration sold as {@code product} – {@code plan} may use (NS-07): only that plan's own,
+     * with the cover their published rates were priced for. Without a product, every table (for the picker's list).
+     */
+    @Transactional(readOnly = true)
+    public List<RateTableOption> rateTableOptions(String product, String plan) {
+        user("READ_PRODUCT");
+        String planName = plan == null || plan.isBlank() ? "Standard" : plan.trim();
+        List<RateTableOption> options = new ArrayList<>();
+        for (RateTable t : em.createQuery("select t from RateTable t order by t.ref", RateTable.class).getResultList()) {
+            if (product != null && !product.isBlank() && (!t.getProduct().getName().equals(product.trim())
+                    || !t.getTier().getName().equals(planName))) {
+                continue;
+            }
+            Optional<RateTableVersion> live = published(t);
+            options.add(new RateTableOption(t.getRef(), t.getTitle(), t.getProduct().getName(), t.getTier().getName(),
+                    live.map(RateTableVersion::getLabel).orElse(null),
+                    live.map(planChanges::coverBasis).orElse(List.of()), t.isActive()));
+        }
+        return options;
+    }
+
+    /**
+     * NS-02: {note}. Someone with product.activate who did not make the configuration reviews what its release would
+     * change on the plan on sale (cover, premium, frequency, rates) and the issued policies the plan has (they keep
+     * their terms). The review belongs to exactly this change of this content version; any later change voids it.
+     */
+    @Transactional
+    public ChecklistView reviewPlanImpact(String ref, JsonNode body) {
+        AppUser actor = user("ACTIVATE_PRODUCT");
+        ProductConfiguration row = lockedConfig(ref);
+        requireStatus(row, Set.of(IN_REVIEW), "impact-reviewed (submit it for review first)");
+        requireChecker(row, actor, "review the impact of");
+        String note = required(text(body, "note"), "note", 1000);
+        if (note.length() < 10) {
+            throw new com.nsure.common.exception.InvalidFieldException("note",
+                    "Say what you checked: the cover and rate change, its pricing basis and the issued policies.");
+        }
+        PlanChangeControl.PlanChange change = planChange(row, existingTier(row));
+        if (!change.requiresReview()) {
+            throw new IllegalArgumentException(ref + " does not change the terms of " + targetProduct(row) + " – "
+                    + planName(row) + " on sale; there is no impact to review.");
+        }
+        planChanges.record(row, change, note, actor.getUsername());
+        return checklistView(row, evaluate(row, false));
+    }
+
     /** A status a save may set: the release statuses only, and Approved/Scheduled only through their actions. */
     static String requireSaveStatus(String requested) {
         String match = STATUSES.stream().filter(s -> s.equalsIgnoreCase(requested)).findFirst().orElse(null);
@@ -261,6 +422,10 @@ public class ProductRelease {
         // NS-03: a material change closes the approved revision; its sign-offs no longer count.
         if (signOffControl != null && row.getRef() != null) {
             signOffControl.invalidate(row.getRef(), "The release changed after approval", actorName());
+        }
+        // NS-02: an impact review describes the change as reviewed, not as it is now.
+        if (planChanges != null && row.getRef() != null) {
+            planChanges.invalidate(row.getRef(), "The configuration changed after its impact review", actorName());
         }
         row.setApprovedBy(null);
         row.setApprovedAt(null);
@@ -296,8 +461,8 @@ public class ProductRelease {
     }
 
     /** Leaving Active or Scheduled through a save is a withdrawal: the plan comes off sale. */
-    void withdrawFromSave(ProductConfiguration row, String actor) {
-        takeOffSale(row, actor, "Withdrawn by saving it as " + row.getStatus());
+    void withdrawFromSave(ProductConfiguration row, String actor, String previousStatus) {
+        takeOffSale(row, actor, "Withdrawn by saving it as " + row.getStatus(), previousStatus);
     }
 
     // ── lifecycle actions ────────────────────────────────────────────────────────────────────────
@@ -305,8 +470,10 @@ public class ProductRelease {
     @Transactional
     public PortfolioViews.ConfigView submit(String ref) {
         AppUser actor = user("UPDATE_PRODUCT");
-        ProductConfiguration row = config(ref);
+        ProductConfiguration row = lockedConfig(ref);
         requireStatus(row, Set.of(DRAFT, WITHDRAWN), "submitted for review");
+        // NS-07: product, plan, rate table and cover are consistent before anyone reviews it (older rows included).
+        validateTarget(row);
         List<String> conflicts = ProductRules.conflicts(ProductRules.parse(mapper, row.getRules()), row);
         if (!conflicts.isEmpty()) {
             throw new IllegalArgumentException("Fix these before review:\n" + String.join("\n", conflicts));
@@ -321,7 +488,7 @@ public class ProductRelease {
     @Transactional
     public PortfolioViews.ConfigView approve(String ref, String note) {
         AppUser actor = user("ACTIVATE_PRODUCT");
-        ProductConfiguration row = config(ref);
+        ProductConfiguration row = lockedConfig(ref);
         requireStatus(row, Set.of(IN_REVIEW), "approved");
         requireChecker(row, actor, "approve");
         String maker = history.madeBy(row);
@@ -353,7 +520,7 @@ public class ProductRelease {
     @Transactional
     public PortfolioViews.ConfigView reject(String ref, String reason) {
         AppUser actor = user("ACTIVATE_PRODUCT");
-        ProductConfiguration row = config(ref);
+        ProductConfiguration row = lockedConfig(ref);
         requireStatus(row, Set.of(IN_REVIEW, APPROVED), "rejected");
         requireChecker(row, actor, "reject");
         String text = required(reason, "reason", 500);
@@ -369,7 +536,8 @@ public class ProductRelease {
     @Transactional
     public PortfolioViews.ConfigView activate(String ref) {
         AppUser actor = user("ACTIVATE_PRODUCT");
-        ProductConfiguration row = config(ref);
+        // NS-08: the row is locked for the activation: a second activation waits, then finds it already released.
+        ProductConfiguration row = lockedConfig(ref);
         requireStatus(row, Set.of(APPROVED), "activated (approve it first)");
         requireChecker(row, actor, "activate");
         Evaluation evaluation = evaluate(row, true);
@@ -388,7 +556,7 @@ public class ProductRelease {
         String previous = row.getStatus();
         JsonNode before = history.content(row);
         release(row, actor.getUsername());
-        row.setVersionNo(row.getVersionNo() + 1);
+        // NS-08: a lifecycle step records its status against the same content version.
         history.record(row, before, actor.getUsername());
         history.publishStatusChange(row, previous, actor.getUsername());
         return view(row);
@@ -397,15 +565,14 @@ public class ProductRelease {
     @Transactional
     public PortfolioViews.ConfigView withdraw(String ref, String reason) {
         AppUser actor = user("ACTIVATE_PRODUCT");
-        ProductConfiguration row = config(ref);
+        ProductConfiguration row = lockedConfig(ref);
         requireStatus(row, Set.of(ACTIVE, SCHEDULED), "withdrawn");
         String text = required(reason, "reason", 500);
         String previous = row.getStatus();
         JsonNode before = history.content(row);
         row.setStatus(WITHDRAWN);
         row.setReleaseNote(text);
-        takeOffSale(row, actor.getUsername(), text);
-        row.setVersionNo(row.getVersionNo() + 1);
+        takeOffSale(row, actor.getUsername(), text, previous);
         history.record(row, before, actor.getUsername());
         history.publishStatusChange(row, previous, actor.getUsername());
         return view(row);
@@ -418,7 +585,7 @@ public class ProductRelease {
     @Transactional
     public PortfolioViews.ConfigView rollback(String ref, int version) {
         AppUser actor = user("UPDATE_PRODUCT");
-        ProductConfiguration row = config(ref);
+        ProductConfiguration row = lockedConfig(ref);
         if (Set.of(ACTIVE, SCHEDULED).contains(row.getStatus())) {
             throw new IllegalArgumentException(ref + " is " + row.getStatus() + ". Withdraw it first; the plan stays on"
                     + " sale as released until a rolled-back version is approved and activated.");
@@ -435,6 +602,7 @@ public class ProductRelease {
         }
         JsonNode before = history.content(row);
         applyContent(row, snapshot);
+        validateTarget(row);
         contentChanged(row);
         row.setStatus(DRAFT);
         row.setReleaseNote("Rolled back to the content of v" + version);
@@ -466,11 +634,12 @@ public class ProductRelease {
                 }
                 CoverTier tier = row.getPublishedTierId() == null ? null : em.find(CoverTier.class, row.getPublishedTierId());
                 if (tier != null) {
-                    tier.putOnSale();
+                    // The scheduled terms take effect now, as approved (a plan on sale kept its terms until today).
+                    tier.release(row.getCoverAmount(), row.getPremiumAmount(), row.getFrequency(),
+                            String.join(", ", split(row.getBenefits())), true);
                 }
                 JsonNode before = history.content(row);
                 row.setStatus(ACTIVE);
-                row.setVersionNo(row.getVersionNo() + 1);
                 history.record(row, before, WorkflowHistory.SYSTEM);
                 history.publishStatusChange(row, SCHEDULED, WorkflowHistory.SYSTEM);
                 promoted++;
@@ -691,6 +860,7 @@ public class ProductRelease {
         if (!conflicts.isEmpty()) {
             throw new IllegalArgumentException("The package cannot be imported:\n" + String.join("\n", conflicts));
         }
+        validateTarget(row);
         em.persist(row);
         history.record(row, null, actor.getUsername());
         for (JsonNode g : pkg.path("goldenCases")) {
@@ -789,7 +959,8 @@ public class ProductRelease {
 
     // ── internals: evaluation ────────────────────────────────────────────────────────────────────
 
-    private record Evaluation(List<CheckItem> items, ObjectNode manifest, List<GoldenCaseView> golden) {
+    private record Evaluation(List<CheckItem> items, ObjectNode manifest, List<GoldenCaseView> golden,
+            PlanChangeControl.PlanChange planChange) {
 
         boolean passed(boolean includeReview) {
             return items.stream().filter(i -> includeReview || !"review".equals(i.key()))
@@ -846,8 +1017,30 @@ public class ProductRelease {
                         : row.getCatalogueProduct() != null && product.isEmpty()
                                 ? "Catalogue product " + row.getCatalogueProduct() + " does not exist"
                         : (product.isPresent() ? "Plan " + planName(row) + " of " + targetProduct(row)
-                                + (existing == null ? " (new plan)" : " (updates the plan)")
+                                + (existing == null ? " (new plan)" : " (existing plan: see the plan change below)")
                                 : "Creates the catalogue product " + targetProduct(row) + " with plan " + planName(row))));
+
+        // NS-02: what the release does to the plan on sale. A change to an existing plan needs an impact review of
+        // exactly this change; the baseline is in the manifest, so a change to the plan after approval is caught.
+        PlanChangeControl.PlanChange change = planChange(row, existing);
+        ObjectNode planNode = manifest.putObject("planChange");
+        planNode.put("existingPlan", change.existingPlan());
+        if (change.baselineRevision() != null) {
+            planNode.put("baselineRevision", change.baselineRevision());
+        }
+        if (change.active() != null) {
+            terms(planNode.putObject("active"), change.active());
+        }
+        terms(planNode.putObject("proposed"), change.proposed());
+        change.changes().forEach(planNode.putArray("changes")::add);
+        items.add(new CheckItem("plan", "Change to the plan on sale", !change.requiresReview() || change.reviewed(),
+                true, !change.existingPlan() ? "New plan: nothing on sale changes"
+                        : change.changes().isEmpty() ? "Same cover, premium and rates as " + planName(row) + " on sale"
+                        : String.join("; ", change.changes()) + ". " + change.issuedPolicies()
+                                + " issued policy(ies) keep the terms they were sold with. " + (change.reviewed()
+                                        ? "Impact reviewed by " + change.review().reviewedBy() + ": "
+                                                + change.review().note()
+                                        : "Needs an impact review by someone who did not make it before approval.")));
 
         // Rates: a rate table version, or the configured flat premium.
         ObjectNode ratesNode = manifest.putObject("rates");
@@ -859,12 +1052,18 @@ public class ProductRelease {
             ratesNode.put("basis", "RATE_TABLE");
             ratesNode.put("rateTable", row.getRateTableRef());
             live.ifPresent(v -> ratesNode.put("version", v.getLabel()));
-            items.add(new CheckItem("rates", "Rates", table.isPresent() && live.isPresent() && sameTarget, true,
-                    table.isEmpty() ? "Rate table " + row.getRateTableRef() + " does not exist"
+            // NS-02: the rates must be priced for the cover the configuration offers.
+            List<BigDecimal> basis = live.map(planChanges::coverBasis).orElse(List.of());
+            basis.forEach(b -> ratesNode.withArray("coverBasis").add(b.toPlainString()));
+            boolean pricedFor = PlanChangeControl.pricedFor(basis, row.getCoverAmount());
+            items.add(new CheckItem("rates", "Rates", table.isPresent() && live.isPresent() && sameTarget && pricedFor,
+                    true, table.isEmpty() ? "Rate table " + row.getRateTableRef() + " does not exist"
                             : !sameTarget ? "Rate table " + row.getRateTableRef() + " is for " + table.get().getTitle()
                                     + ", not " + targetProduct(row) + " – " + planName(row)
                             : live.isEmpty() ? "Rate table " + row.getRateTableRef() + " has no published version"
-                            : "Rate table " + row.getRateTableRef() + " version " + live.get().getLabel()));
+                            : !pricedFor ? coverBasisProblem(row, live.get(), basis)
+                            : "Rate table " + row.getRateTableRef() + " version " + live.get().getLabel()
+                                    + " priced for cover of " + PlanChangeControl.basisText(basis)));
         } else {
             ratesNode.put("basis", "FLAT");
             ratesNode.put("premium", row.getPremiumAmount());
@@ -991,8 +1190,57 @@ public class ProductRelease {
                             : b.message() + ("MISSING_SIGNOFF".equals(b.code()) ? " " + who(s, b.function()) : ""))
                             .toList());
             items.add(new CheckItem("signoffs", "Functional sign-offs", s.complete(), true, detail));
+        } else if (releaseSignOffs && signOffControl != null && Set.of(DRAFT, IN_REVIEW, WITHDRAWN)
+                .contains(row.getStatus())) {
+            // NS-04: the sign-offs activation will need are on the checklist from the start, so it never says the
+            // release passes while something it does not list still stops activation.
+            ReleaseSignOffControl.Status s = signOffControl.status(row, null, sha256(write(manifest)), maker,
+                    targetProduct(row), true);
+            List<String> required = s.functions().stream().filter(ReleaseSignOffControl.FunctionView::required)
+                    .map(f -> ReleaseSignOffControl.title(f.function()) + " " + who(s, f.function())).toList();
+            items.add(new CheckItem("signoffs", "Functional sign-offs", required.isEmpty(), false,
+                    required.isEmpty() ? "None required" : "Needed after approval, before activation: "
+                            + String.join("; ", required)));
         }
-        return new Evaluation(items, manifest, golden);
+        return new Evaluation(items, manifest, golden, change);
+    }
+
+    private static void terms(ObjectNode node, PlanChangeControl.Terms t) {
+        node.put("cover", t.cover());
+        node.put("premium", t.premium());
+        node.put("frequency", t.frequency());
+        node.put("rateTable", t.rateTable());
+        node.put("rateVersion", t.rateVersion());
+    }
+
+    private CoverTier existingTier(ProductConfiguration row) {
+        return product(targetProduct(row)).flatMap(p -> tier(p, planName(row))).orElse(null);
+    }
+
+    /** NS-02: the plan on sale (its baseline) against what this configuration would put on sale. */
+    PlanChangeControl.PlanChange planChange(ProductConfiguration row, CoverTier existing) {
+        Optional<RateTableVersion> live = row.getRateTableRef() == null ? Optional.empty()
+                : rateTable(row.getRateTableRef()).flatMap(this::published);
+        PlanChangeControl.Terms proposed = new PlanChangeControl.Terms(row.getCoverAmount(), row.getPremiumAmount(),
+                row.getFrequency(), row.getRateTableRef(), live.map(RateTableVersion::getLabel).orElse(null),
+                live.map(planChanges::coverBasis).orElse(List.of()));
+        Optional<PlanChangeControl.Baseline> baseline = planChanges.baseline(existing, row.getRef(), row.getVersionNo());
+        PlanChangeControl.Terms active = baseline.map(PlanChangeControl.Baseline::terms).orElse(null);
+        List<String> changes = PlanChangeControl.differences(planName(row), active, proposed);
+        long issued = existing == null ? 0 : planChanges.issuedPolicies(targetProduct(row), planName(row));
+        String hash = sha256(targetProduct(row) + "|" + planName(row) + "|" + key(active) + "|" + key(proposed));
+        boolean requires = active != null && !changes.isEmpty();
+        PlanChangeControl.Review review = planChanges.currentReview(row.getRef()).orElse(null);
+        boolean reviewed = requires && review != null && review.changeHash().equals(hash)
+                && review.versionNo() == row.getVersionNo();
+        return new PlanChangeControl.PlanChange(targetProduct(row), planName(row), existing != null,
+                baseline.map(PlanChangeControl.Baseline::revision).orElse(null), active, proposed, changes, issued, hash,
+                requires, reviewed, reviewed ? review : null);
+    }
+
+    private static String key(PlanChangeControl.Terms t) {
+        return t == null ? "none" : t.cover() + "/" + t.premium() + "/" + t.frequency() + "/" + t.rateTable() + "/"
+                + t.rateVersion();
     }
 
     /** {result, actual}: PASS or FAIL with what the configuration gives now. */
@@ -1044,6 +1292,15 @@ public class ProductRelease {
         int waitingDays = row.getWaitingMonths() * 30;
         int maxBeneficiaries = ProductRules.intRule(rules, "maxBeneficiaries") == null ? 5
                 : ProductRules.intRule(rules, "maxBeneficiaries");
+        // NS-02: an existing plan changes only as reviewed, and only as the change that was reviewed. Re-checked here,
+        // under the activation's lock, whatever path led to the release.
+        CoverTier before = existingTier(row);
+        PlanChangeControl.PlanChange change = before == null ? null : planChange(row, before);
+        if (change != null && change.requiresReview() && !change.reviewed()) {
+            throw new IllegalArgumentException(row.getRef() + " would change " + targetProduct(row) + " – "
+                    + planName(row) + " on sale (" + String.join("; ", change.changes()) + ") without an impact"
+                    + " review of that change. Return it to review and record the impact review.");
+        }
         InsuranceProduct product = product(targetProduct(row)).orElseGet(() -> {
             InsuranceProduct created = InsuranceProduct.released(targetProduct(row), row.getDescription(),
                     productType(row), String.join("\n", split(row.getBenefits())), waitingDays, row.getGraceDays(),
@@ -1058,8 +1315,11 @@ public class ProductRelease {
             em.persist(created);
             return created;
         });
-        tier.release(row.getCoverAmount(), row.getPremiumAmount(), row.getFrequency(),
-                String.join(", ", split(row.getBenefits())), due);
+        if (due || before == null) {
+            tier.release(row.getCoverAmount(), row.getPremiumAmount(), row.getFrequency(),
+                    String.join(", ", split(row.getBenefits())), due);
+        }
+        // else: a scheduled change to a plan on sale leaves it on sale as it is until the effective date (promoteDue).
         RelationshipType self = em.createQuery("select r from RelationshipType r where r.selfRelationship = true",
                 RelationshipType.class).setMaxResults(1).getResultStream().findFirst().orElse(null);
         if (self != null) {
@@ -1089,6 +1349,13 @@ public class ProductRelease {
         em.persist(terms);
         terms.approve(actor);
         em.flush();
+        // NS-02: the terms this release puts on sale are the plan's next revision, with the review that allowed it.
+        PlanChangeControl.Terms proposed = change != null ? change.proposed() : planChange(row, null).proposed();
+        int revision = planChanges.recordRevision(tier, proposed, due ? "RELEASE" : "SCHEDULED_RELEASE", row,
+                row.getManifestChecksum(), change != null && change.review() != null ? change.review().id() : null,
+                change == null ? "New plan released from " + row.getRef() + " v" + row.getVersionNo()
+                        : change.changes().isEmpty() ? "Re-released unchanged from " + row.getRef()
+                        : String.join("; ", change.changes()), actor);
         row.setPublishedTierId(tier.getId());
         row.setProductVersionId(terms.getId());
         row.setReleasedBy(actor);
@@ -1100,13 +1367,17 @@ public class ProductRelease {
                 "ProductConfiguration", row.getRef(), product.getName() + " – " + tier.getName() + ": cover "
                         + row.getCoverAmount() + ", premium " + row.getPremiumAmount() + " " + row.getFrequency()
                         + ", ages " + row.getMinAge() + "–" + row.getMaxAge() + ", terms " + terms.getLabel()
-                        + " from " + from + ", manifest " + row.getManifestChecksum());
+                        + " from " + from + ", plan revision " + revision + ", manifest " + row.getManifestChecksum());
     }
 
-    private void takeOffSale(ProductConfiguration row, String actor, String reason) {
+    private void takeOffSale(ProductConfiguration row, String actor, String reason, String previousStatus) {
         if (row.getPublishedTierId() != null) {
             CoverTier tier = em.find(CoverTier.class, row.getPublishedTierId());
-            if (tier != null) {
+            // A scheduled change to a plan already on sale never took effect: the plan stays on sale as it was.
+            boolean scheduledChange = SCHEDULED.equals(previousStatus) && tier != null
+                    && planChanges.baseline(tier, row.getRef(), row.getVersionNo()).map(b -> b.revision() != null)
+                            .orElse(false);
+            if (tier != null && !scheduledChange) {
                 tier.withdraw();
             }
         }
@@ -1124,7 +1395,7 @@ public class ProductRelease {
         if (releaseNote != null) {
             row.setReleaseNote(clip(releaseNote, 500));
         }
-        row.setVersionNo(row.getVersionNo() + 1);
+        // NS-08: the content version stays; the history records the status change against it.
         history.record(row, before, actor);
         history.publishStatusChange(row, previous, actor);
         evidence.record(actor, note, "ProductConfiguration", row.getRef(), "v" + row.getVersionNo() + " " + status);
@@ -1155,13 +1426,120 @@ public class ProductRelease {
         if (!Set.of(ACTIVE, SCHEDULED).contains(row.getStatus())) {
             actions.add("rollback");
         }
-        return new ChecklistView(row.getRef(), row.getVersionNo(), row.getStatus(),
-                evaluation.passed(!Set.of(DRAFT, IN_REVIEW, WITHDRAWN).contains(row.getStatus())), evaluation.items(),
+        boolean matches = row.getManifestChecksum() == null || checksum.equals(row.getManifestChecksum());
+        AppUser viewer = security.authenticatedUser();
+        ReleaseSignOffControl.Status signOffs = signOffControl == null ? null : signOffStatus(row, viewer, checksum);
+        Gate gate = gate(row, evaluation, viewer, signOffs, matches);
+        return new ChecklistView(row.getRef(), row.getVersionNo(), row.getStatus(), gate.passed(), evaluation.items(),
                 frozen == null ? evaluation.manifest() : frozen, row.getManifestChecksum() == null ? checksum
-                        : row.getManifestChecksum(), frozen != null,
-                row.getManifestChecksum() == null || checksum.equals(row.getManifestChecksum()), evaluation.golden(),
-                ProductRules.CATALOG, actions, signOffControl == null ? null
-                        : signOffStatus(row, security.authenticatedUser(), checksum));
+                        : row.getManifestChecksum(), frozen != null, matches, evaluation.golden(),
+                ProductRules.CATALOG, actions, signOffs, gate.stage(), gate.readyToApprove(), gate.readyToActivate(),
+                gate.missing(), gate.permitted(), gate.blocked(), evaluation.planChange());
+    }
+
+    private record Gate(String stage, boolean passed, boolean readyToApprove, boolean readyToActivate,
+            List<String> missing, List<String> permitted, Map<String, List<String>> blocked) {
+    }
+
+    /**
+     * NS-04/NS-05: the checklist's verdict for the next step of this stage, and which steps the signed-in user may
+     * take now, with the reasons for the others, as the server will decide them. The screen shows exactly this.
+     */
+    private Gate gate(ProductConfiguration row, Evaluation evaluation, AppUser viewer,
+            ReleaseSignOffControl.Status signOffs, boolean manifestMatches) {
+        String status = row.getStatus() == null ? DRAFT : row.getStatus();
+        String stage = switch (status) {
+            case IN_REVIEW -> "review";
+            case APPROVED -> "approved";
+            case ACTIVE, SCHEDULED -> "released";
+            default -> "draft";
+        };
+        List<String> beforeApproval = evaluation.items().stream()
+                .filter(i -> i.blocking() && !i.ok() && !"review".equals(i.key()) && !"signoffs".equals(i.key()))
+                .map(i -> i.label() + ": " + i.detail()).toList();
+        List<String> beforeActivation = new ArrayList<>(evaluation.items().stream()
+                .filter(i -> i.blocking() && !i.ok()).map(i -> i.label() + ": " + i.detail()).toList());
+        if (!manifestMatches) {
+            beforeActivation.add("Release manifest: something changed since " + row.getApprovedBy()
+                    + " approved it. Return it to draft and approve it again.");
+        }
+        boolean readyToApprove = IN_REVIEW.equals(status) && beforeApproval.isEmpty();
+        boolean readyToActivate = APPROVED.equals(status) && beforeActivation.isEmpty();
+        List<String> missing = switch (stage) {
+            case "draft", "review" -> beforeApproval;
+            case "approved" -> List.copyOf(beforeActivation);
+            default -> List.of();
+        };
+        boolean passed = switch (stage) {
+            case "draft", "review" -> beforeApproval.isEmpty();
+            case "approved" -> beforeActivation.isEmpty();
+            default -> evaluation.passed(true);
+        };
+
+        String maker = history.madeBy(row);
+        boolean isMaker = maker != null && viewer != null && maker.equalsIgnoreCase(viewer.getUsername());
+        String makerReason = "You made the current version of " + row.getRef() + ", so another user does this.";
+        Map<String, List<String>> blocked = new LinkedHashMap<>();
+        List<String> permitted = new ArrayList<>();
+        java.util.function.BiConsumer<String, List<String>> decide = (action, reasons) -> {
+            List<String> r = reasons.stream().filter(java.util.Objects::nonNull).toList();
+            if (r.isEmpty()) {
+                permitted.add(action);
+            } else {
+                blocked.put(action, r);
+            }
+        };
+        java.util.function.Function<String, String> needs = code -> viewer != null && viewer.hasPermissionTo(code)
+                ? null : "Needs the " + code + " permission.";
+        switch (stage) {
+            case "draft" -> {
+                List<String> conflicts = ProductRules.conflicts(ProductRules.parse(mapper, row.getRules()), row);
+                List<String> r = new ArrayList<>();
+                r.add(needs.apply("UPDATE_PRODUCT"));
+                r.addAll(conflicts);
+                decide.accept("submit", r);
+            }
+            case "review" -> {
+                PlanChangeControl.PlanChange change = evaluation.planChange();
+                if (change != null && change.requiresReview() && !change.reviewed()) {
+                    decide.accept("impactReview", java.util.Arrays.asList(needs.apply("ACTIVATE_PRODUCT"),
+                            isMaker ? makerReason : null));
+                }
+                List<String> r = new ArrayList<>(java.util.Arrays.asList(needs.apply("ACTIVATE_PRODUCT"),
+                        isMaker ? makerReason : null));
+                r.addAll(beforeApproval);
+                decide.accept("approve", r);
+                decide.accept("reject", java.util.Arrays.asList(needs.apply("ACTIVATE_PRODUCT"),
+                        isMaker ? makerReason : null));
+            }
+            case "approved" -> {
+                if (releaseSignOffs && signOffs != null && !signOffs.complete()) {
+                    boolean canSign = signOffs.allowedActions().stream().anyMatch(a -> a.startsWith("SIGN_OFF_"));
+                    decide.accept("signoff", canSign ? List.of() : List.of(signOffs.functions().stream()
+                            .filter(f -> f.required() && f.decision() == null && f.youCannotSignBecause() != null)
+                            .map(f -> ReleaseSignOffControl.title(f.function()) + ": " + f.youCannotSignBecause())
+                            .reduce((a, b) -> a + " " + b).orElse("Nothing you can sign off.")));
+                }
+                List<String> r = new ArrayList<>(java.util.Arrays.asList(needs.apply("ACTIVATE_PRODUCT"),
+                        isMaker ? makerReason : null));
+                r.addAll(beforeActivation);
+                if (r.stream().allMatch(java.util.Objects::isNull) && releaseSignOffs && signOffs != null
+                        && !signOffs.allowedActions().contains("ACTIVATE")) {
+                    r.add("You signed off this release, so another user activates it.");
+                }
+                decide.accept("activate", r);
+                decide.accept("reject", java.util.Arrays.asList(needs.apply("ACTIVATE_PRODUCT"),
+                        isMaker ? makerReason : null));
+            }
+            case "released" -> decide.accept("withdraw", java.util.Collections.singletonList(
+                    needs.apply("ACTIVATE_PRODUCT")));
+            default -> {
+            }
+        }
+        if (!"released".equals(stage)) {
+            decide.accept("rollback", java.util.Collections.singletonList(needs.apply("UPDATE_PRODUCT")));
+        }
+        return new Gate(stage, passed, readyToApprove, readyToActivate, missing, permitted, blocked);
     }
 
     /** Who may still give a function's sign-off, for the checklist line. */
@@ -1224,7 +1602,7 @@ public class ProductRelease {
         row.setDomain(clip(c.path("domain").asText("Individual Life"), 40));
         row.setCurrency(clip(c.path("currency").asText(com.nsure.common.InsurerCurrency.code()), 8));
         row.setDescription(clip(c.path("description").asText(row.getName()), 500));
-        row.setEffectiveOn(clip(c.path("effective").asText("2026-10-01"), 20));
+        row.setEffectiveOn(clip(c.path("effective").asText(com.nsure.common.BusinessTime.today().toString()), 20));
         row.setMinAge(c.path("minAge").asInt(18));
         row.setMaxAge(c.path("maxAge").asInt(65));
         row.setWaitingMonths(c.path("waitingMonths").asInt(3));
@@ -1317,6 +1695,16 @@ public class ProductRelease {
     private static String productType(ProductConfiguration row) {
         String benefits = row.getBenefits() == null ? "" : row.getBenefits();
         return benefits.contains("Hospital cash") ? "Health" : benefits.contains("Funeral") ? "Funeral" : "Life Cover";
+    }
+
+    /** The configuration locked for a lifecycle step, so two steps on one configuration run one after the other. */
+    private ProductConfiguration lockedConfig(String ref) {
+        ProductConfiguration row = em.createQuery("select c from ProductConfiguration c where c.ref = :r",
+                        ProductConfiguration.class).setParameter("r", ref)
+                .setLockMode(jakarta.persistence.LockModeType.PESSIMISTIC_WRITE).getResultStream().findFirst()
+                .orElseThrow(() -> new NotFoundException("Product configuration " + ref + " not found"));
+        em.refresh(row);
+        return row;
     }
 
     private ProductConfiguration config(String ref) {

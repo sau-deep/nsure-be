@@ -69,6 +69,23 @@ public class ProductReleaseController {
         };
     }
 
+    /**
+     * Nsure 02 (NS-02): {note}. The impact review of what the release would change on the plan on sale; needed before
+     * approval whenever it changes an existing plan's cover, premium, frequency or rates.
+     */
+    @PostMapping("/product-configs/{ref}/impact-review")
+    public ProductRelease.ChecklistView impactReview(@PathVariable String ref, @RequestBody(required = false) JsonNode body) {
+        return release.reviewPlanImpact(ref, body);
+    }
+
+    /** Nsure 02 (NS-07): the rate tables a configuration sold as product – plan may be priced from, with cover basis. */
+    @GetMapping("/product-rate-tables")
+    public List<ProductRelease.RateTableOption> rateTableOptions(
+            @org.springframework.web.bind.annotation.RequestParam(required = false) String product,
+            @org.springframework.web.bind.annotation.RequestParam(required = false) String plan) {
+        return release.rateTableOptions(product, plan);
+    }
+
     /** Re-runs the golden cases against the configuration as it stands. */
     @PostMapping("/product-configs/{ref}/golden-cases/run")
     public List<ProductRelease.GoldenCaseView> runGolden(@PathVariable String ref) {

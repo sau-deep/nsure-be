@@ -1,0 +1,86 @@
+databaseChangeLog:
+  # Nsure 02 (UI test report 2026-12-07: NS-02, NS-04, NS-05, NS-06, NS-07, NS-08). Releasing CFG-007 onto Family
+  # Funeral Bronze silently changed the plan's cover from BWP 25,000 to BWP 300,000 while it stayed priced from
+  # RT-00001 (rated for 25,000). A plan's saleable terms are now explicit revisions: each release that changes them
+  # records the revision it replaces and the impact review that allowed the change. A configuration also carries an
+  # optimistic lock, so two edits or two activations cannot both win.
+  - changeSet:
+      id: 261-plan-revisions
+      author: nsure
+      changes:
+        - createTable:
+            tableName: prod_plan_revision
+            columns:
+              - column: {name: id, type: bigint, autoIncrement: true, constraints: {primaryKey: true, nullable: false, primaryKeyName: pk_prod_plan_revision}}
+              - column: {name: tier_id, type: bigint, constraints: {nullable: false}}
+              - column: {name: revision_no, type: int, constraints: {nullable: false}}
+              - column: {name: product, type: varchar(100), constraints: {nullable: false}}
+              - column: {name: plan_name, type: varchar(60), constraints: {nullable: false}}
+              - column: {name: cover_amount, type: int, constraints: {nullable: false}}
+              - column: {name: premium, type: int, constraints: {nullable: false}}
+              - column: {name: premium_frequency, type: varchar(20), constraints: {nullable: false}}
+              - column: {name: rate_table_ref, type: varchar(20)}
+              - column: {name: rate_version, type: varchar(40)}
+              - column: {name: source, type: varchar(40), constraints: {nullable: false}}
+              - column: {name: config_ref, type: varchar(20)}
+              - column: {name: config_version, type: int}
+              - column: {name: manifest_checksum, type: varchar(64)}
+              - column: {name: impact_review_id, type: bigint}
+              - column: {name: change_summary, type: varchar(500)}
+              - column: {name: recorded_by, type: varchar(100), constraints: {nullable: false}}
+              - column: {name: recorded_at, type: timestamp(6), constraints: {nullable: false}}
+        - addUniqueConstraint:
+            tableName: prod_plan_revision
+            columnNames: tier_id, revision_no
+            constraintName: uk_prod_plan_revision
+        # Revision 1 of every plan is what the catalogue sells today.
+        - sql:
+            sql: >-
+              INSERT INTO prod_plan_revision (tier_id, revision_no, product, plan_name, cover_amount, premium,
+              premium_frequency, source, change_summary, recorded_by, recorded_at)
+              SELECT t.id, 1, p.name, t.name, t.cover_amount, t.premium, COALESCE(t.premium_frequency, 'Monthly'),
+              'CATALOGUE_BASELINE', 'Plan terms when revisions were introduced', 'system', CURRENT_TIMESTAMP
+              FROM ins_cover_tier t JOIN ins_product p ON p.id = t.product_id
+        # ... with the rate table and published rate version a rate-priced plan is sold at.
+        - sql:
+            sql: >-
+              UPDATE prod_plan_revision SET
+              rate_table_ref = (SELECT MIN(rt.record_ref) FROM ins_rate_table rt WHERE rt.tier_id = prod_plan_revision.tier_id),
+              rate_version = (SELECT CONCAT(MIN(rt.record_ref), CONCAT('-v', MAX(v.version_no))) FROM ins_rate_table rt
+              JOIN ins_rate_table_version v ON v.rate_table_id = rt.id AND v.status = 'PUBLISHED'
+              WHERE rt.tier_id = prod_plan_revision.tier_id)
+              WHERE revision_no = 1
+
+  - changeSet:
+      id: 261-plan-impact-reviews
+      author: nsure
+      changes:
+        - createTable:
+            tableName: prod_plan_impact_review
+            columns:
+              - column: {name: id, type: bigint, autoIncrement: true, constraints: {primaryKey: true, nullable: false, primaryKeyName: pk_prod_plan_impact_review}}
+              - column: {name: config_ref, type: varchar(20), constraints: {nullable: false}}
+              - column: {name: version_no, type: int, constraints: {nullable: false}}
+              - column: {name: change_hash, type: varchar(64), constraints: {nullable: false}}
+              - column: {name: change_summary, type: varchar(1000), constraints: {nullable: false}}
+              - column: {name: issued_policies, type: bigint, constraints: {nullable: false}}
+              - column: {name: note, type: varchar(1000), constraints: {nullable: false}}
+              - column: {name: reviewed_by, type: varchar(100), constraints: {nullable: false}}
+              - column: {name: reviewed_at, type: timestamp(6), constraints: {nullable: false}}
+              - column: {name: status, type: varchar(20), constraints: {nullable: false}}
+              - column: {name: closed_reason, type: varchar(500)}
+        - createIndex:
+            tableName: prod_plan_impact_review
+            indexName: ix_prod_plan_impact_review_ref
+            columns:
+              - column: {name: config_ref}
+              - column: {name: status}
+
+  - changeSet:
+      id: 261-product-config-lock-version
+      author: nsure
+      changes:
+        - addColumn:
+            tableName: ins_product_config
+            columns:
+              - column: {name: lock_version, type: bigint, defaultValueNumeric: 0, constraints: {nullable: false}}
