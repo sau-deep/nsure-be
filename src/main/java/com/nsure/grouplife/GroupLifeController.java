@@ -91,6 +91,12 @@ public class GroupLifeController {
         return groupLife.decideEvent(ref, body);
     }
 
+    /** NS-28 {approve, note}: an actuary signs off a material renewal rate change. */
+    @PostMapping("/events/{ref}/actuarial-decision")
+    public Map<String, Object> actuarialDecision(@PathVariable String ref, @RequestBody JsonNode body) {
+        return groupLife.actuarialDecision(ref, body);
+    }
+
     @GetMapping("/schemes/{ref}/timeline")
     public List<Map<String, Object>> timeline(@PathVariable String ref) {
         return groupLife.timeline(ref);

@@ -109,6 +109,10 @@ public final class Events {
     public static final String OFFER_ANSWERED = "OfferAnswered";
     // IL03/IL04 policy servicing.
     public static final String POLICY_CHANGED = "PolicyChanged";
+    /** Nsure 08 (NS-27): policyRef, renewalRef, termEnd, effectiveDate, proposedPremium. A term renewal is proposed. */
+    public static final String POLICY_RENEWAL_DUE = "PolicyRenewalDue";
+    /** Nsure 08 (NS-27): policyRef, renewalRef, effectiveDate, coverEndDate, premium. A term renewal took effect. */
+    public static final String POLICY_RENEWED = "PolicyRenewed";
     /** policyRef, customerName, product, premiumDue, graceEnds. The premium is overdue; cover continues in grace. */
     public static final String POLICY_GRACE_STARTED = "PolicyGraceStarted";
     public static final String COVER_LAPSED = "CoverLapsed";

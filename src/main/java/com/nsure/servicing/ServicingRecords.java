@@ -79,9 +79,155 @@ public final class ServicingRecords {
         String decisionNote;
         @Column(name = "applied_at")
         LocalDateTime appliedAt;
+        /** NS-31: the preview this endorsement was confirmed against. */
+        @Column(name = "preview_ref", length = 20)
+        String previewRef;
+        /** NS-30: the underwriting loading the new premium kept, and the rate version it was priced on. */
+        @Column(name = "loading_percent", precision = 7, scale = 2)
+        BigDecimal loadingPercent;
+        @Column(name = "rate_table_version", length = 60)
+        String rateTableVersion;
+        /** NS-30: the underwriter who accepted a cover increase; a different person then approves it. */
+        @Column(name = "underwritten_by", length = 100)
+        String underwrittenBy;
+        @Column(name = "underwritten_at")
+        LocalDateTime underwrittenAt;
+        @Column(name = "underwriting_note", length = 500)
+        String underwritingNote;
         @Version
         @Column(name = "row_version", nullable = false)
         long version;
+    }
+
+    /**
+     * NS-31: what a preview showed, fixed when it was shown. A confirmation must name an unexpired, unused preview of
+     * the same request on the same policy revision; anything else is refused as stale.
+     */
+    @Entity(name = "EndorsementPreview")
+    @Table(name = "pol_endorsement_preview")
+    public static class EndorsementPreview {
+        @Id
+        @GeneratedValue(strategy = GenerationType.IDENTITY)
+        Long id;
+        @Column(name = "record_ref", nullable = false, length = 20)
+        String ref;
+        @Column(name = "policy_ref", nullable = false, length = 20)
+        String policyRef;
+        @Column(name = "policy_revision", nullable = false)
+        long policyRevision;
+        @Column(name = "request_hash", nullable = false, length = 64)
+        String requestHash;
+        @Column(name = "preview_json", nullable = false, length = 8000)
+        String previewJson;
+        @Column(name = "created_by", nullable = false, length = 100)
+        String createdBy;
+        @Column(name = "created_at", nullable = false)
+        LocalDateTime createdAt;
+        @Column(name = "expires_at", nullable = false)
+        LocalDateTime expiresAt;
+        @Column(name = "used_by", length = 20)
+        String usedBy;
+    }
+
+    /**
+     * NS-27: an individual policy's renewal at the end of its term. Proposed by the daily job, accepted by the
+     * policyholder (consent that expires), approved by a second person, and applied on its effective date only.
+     */
+    @Entity(name = "PolicyRenewal")
+    @Table(name = "pol_renewal")
+    public static class PolicyRenewal {
+        @Id
+        @GeneratedValue(strategy = GenerationType.IDENTITY)
+        Long id;
+        @Column(name = "record_ref", nullable = false, length = 20)
+        String ref;
+        @Column(name = "policy_ref", nullable = false, length = 20)
+        String policyRef;
+        @Column(name = "term_end", nullable = false)
+        LocalDate termEnd;
+        @Column(name = "effective_date", nullable = false)
+        LocalDate effectiveDate;
+        @Column(name = "term_years", nullable = false)
+        int termYears;
+        @Column(name = "new_cover_end", nullable = false)
+        LocalDate newCoverEnd;
+        @Column(name = "sum_assured", nullable = false, precision = 19, scale = 2)
+        BigDecimal sumAssured;
+        @Column(name = "old_premium", nullable = false, precision = 19, scale = 2)
+        BigDecimal oldPremium;
+        @Column(name = "proposed_premium", nullable = false, precision = 19, scale = 2)
+        BigDecimal proposedPremium;
+        @Column(name = "loading_percent", precision = 7, scale = 2)
+        BigDecimal loadingPercent;
+        @Column(name = "rate_table_version", length = 60)
+        String rateTableVersion;
+        @Column(nullable = false, length = 1000)
+        String basis;
+        @Column(nullable = false, length = 30)
+        String status;
+        @Column(name = "consent_given_at")
+        LocalDateTime consentGivenAt;
+        @Column(name = "consent_expires_on")
+        LocalDate consentExpiresOn;
+        @Column(name = "consent_evidence", length = 300)
+        String consentEvidence;
+        @Column(name = "consent_recorded_by", length = 100)
+        String consentRecordedBy;
+        @Column(name = "decided_by", length = 100)
+        String decidedBy;
+        @Column(name = "decided_at")
+        LocalDateTime decidedAt;
+        @Column(name = "decision_note", length = 500)
+        String decisionNote;
+        @Column(name = "applied_at")
+        LocalDateTime appliedAt;
+        @Column(name = "outcome_note", length = 500)
+        String outcomeNote;
+        @Column(name = "created_by", nullable = false, length = 100)
+        String createdBy;
+        @Column(name = "created_at", nullable = false)
+        LocalDateTime createdAt;
+        @Version
+        @Column(name = "row_version", nullable = false)
+        long version;
+    }
+
+    /**
+     * Effective-date work done once per policy/action/revision key ({@code actionKey}). DONE rows make a repeated or
+     * concurrent run a no-op; FAILED rows retry with backoff; EXCEPTION rows wait for a person.
+     */
+    @Entity(name = "DueWork")
+    @Table(name = "svc_due_work")
+    public static class DueWork {
+        @Id
+        @GeneratedValue(strategy = GenerationType.IDENTITY)
+        Long id;
+        @Column(name = "action_key", nullable = false, length = 160)
+        String actionKey;
+        @Column(nullable = false, length = 40)
+        String action;
+        @Column(name = "subject_ref", nullable = false, length = 40)
+        String subjectRef;
+        @Column(name = "business_date", nullable = false)
+        LocalDate businessDate;
+        @Column(nullable = false, length = 20)
+        String status;
+        @Column(nullable = false)
+        int attempts;
+        @Column(length = 1000)
+        String outcome;
+        @Column(name = "next_attempt_at")
+        LocalDateTime nextAttemptAt;
+        @Column(length = 100)
+        String node;
+        @Column(name = "created_at", nullable = false)
+        LocalDateTime createdAt;
+        @Column(name = "updated_at", nullable = false)
+        LocalDateTime updatedAt;
+        @Column(name = "resolved_by", length = 100)
+        String resolvedBy;
+        @Column(name = "resolved_at")
+        LocalDateTime resolvedAt;
     }
 
     /** A contractual benefit a product defines (NS-IL03-005). A product without a rule does not offer the benefit. */
@@ -150,6 +296,18 @@ public final class ServicingRecords {
         /** Comma-separated saleable policy terms in years; null when the product has no selected term (section 06). */
         @Column(name = "term_options", length = 60)
         String termOptions;
+        /** NS-27: a policy on a term product may renew at the end of its term; proposed this many days ahead. */
+        @Column(name = "renewal_allowed", nullable = false)
+        boolean renewalAllowed;
+        @Column(name = "renewal_lead_days", nullable = false)
+        int renewalLeadDays = 60;
+        /** NS-29: whether a custom sum assured may be chosen; null lets a single-plan product take one. */
+        @Column(name = "custom_cover_allowed")
+        Boolean customCoverAllowed;
+        @Column(name = "custom_cover_min", precision = 19, scale = 2)
+        BigDecimal customCoverMin;
+        @Column(name = "custom_cover_max", precision = 19, scale = 2)
+        BigDecimal customCoverMax;
         @Column(name = "updated_by", length = 100)
         String updatedBy;
         @Column(name = "updated_at")

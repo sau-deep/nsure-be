@@ -21,10 +21,15 @@ public class ServicingController {
     private final ServicingCorrections corrections;
 
     private final DependantRules dependantRules;
+    private final PolicyRenewalService renewals;
+    private final DueWorkRunner dueWork;
     private final com.nsure.portfolio.InsuredParties insuredParties;
 
     public ServicingController(ServicingService servicing, ServicingCorrections corrections,
-            DependantRules dependantRules, com.nsure.portfolio.InsuredParties insuredParties) {
+            DependantRules dependantRules, com.nsure.portfolio.InsuredParties insuredParties,
+            PolicyRenewalService renewals, DueWorkRunner dueWork) {
+        this.renewals = renewals;
+        this.dueWork = dueWork;
         this.dependantRules = dependantRules;
         this.insuredParties = insuredParties;
         this.corrections = corrections;
@@ -217,5 +222,47 @@ public class ServicingController {
     @PutMapping("/rules/{id}")
     public ServicingViews.ServicingRuleView saveServicingRule(@PathVariable Long id, @RequestBody JsonNode body) {
         return servicing.saveServicingRule(id, body);
+    }
+
+    /** NS-29: the plans of the policy's own product, whether a custom amount is allowed, and type labels. */
+    @GetMapping("/policies/{ref}/endorsement-options")
+    public ServicingViews.EndorsementOptions endorsementOptions(@PathVariable String ref) {
+        return servicing.options(ref);
+    }
+
+    /** NS-27: individual term renewals, by status and/or policy. */
+    @GetMapping("/renewals")
+    public List<ServicingViews.RenewalView> renewals(@RequestParam(required = false) String status,
+            @RequestParam(required = false) String policyRef) {
+        return renewals.renewals(status, policyRef);
+    }
+
+    /** {consentEvidence, consentGivenOn?}: the policyholder accepted the renewal terms. */
+    @PostMapping("/renewals/{ref}/acceptance")
+    public ServicingViews.RenewalView acceptRenewal(@PathVariable String ref, @RequestBody JsonNode body) {
+        return renewals.accept(ref, body);
+    }
+
+    /** {approve, note}: a second person decides the accepted renewal. */
+    @PostMapping("/renewals/{ref}/decision")
+    public ServicingViews.RenewalView decideRenewal(@PathVariable String ref, @RequestBody JsonNode body) {
+        return renewals.decide(ref, body);
+    }
+
+    /** Effective-date work and its exception queue (status OPEN lists FAILED and EXCEPTION). */
+    @GetMapping("/due-work")
+    public List<ServicingViews.DueWorkView> dueWork(@RequestParam(required = false) String status) {
+        return dueWork.list(status);
+    }
+
+    @PostMapping("/due-work/run")
+    public ServicingViews.DueRun runDueWork() {
+        return dueWork.runNow();
+    }
+
+    /** {action RETRY|RESOLVE, note} */
+    @PostMapping("/due-work/{id}/action")
+    public ServicingViews.DueWorkView actOnDueWork(@PathVariable Long id, @RequestBody JsonNode body) {
+        return dueWork.act(id, body);
     }
 }

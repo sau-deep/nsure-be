@@ -190,6 +190,11 @@ public class PolicyLifeCover {
         this.monthlyPremium = monthlyPremium;
     }
 
+    /** Nsure 08 (NS-30): an applied cover change moves the life's cover with the policy's. */
+    public void setCoverAmount(BigDecimal coverAmount) {
+        this.coverAmount = coverAmount;
+    }
+
     PolicyLifeCover(CoverRecord record, RateTableService.PricedLife line, int displayOrder) {
         if (record instanceof InsurancePolicy owner) {
             this.policy = owner;

@@ -584,3 +584,6 @@ databaseChangeLog:
   - include:
       file: changes/262-rate-table-creation-notice.yaml
       relativeToChangelogFile: true
+  - include:
+      file: changes/266-renewal-endorsement-lifecycle.yaml
+      relativeToChangelogFile: true

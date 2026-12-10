@@ -54,6 +54,10 @@ public class PolicyRider {
         return id;
     }
 
+    BigDecimal getMonthlyPremium() {
+        return monthlyPremium;
+    }
+
     String getRiderCode() {
         return riderCode;
     }

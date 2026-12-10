@@ -1,0 +1,134 @@
+databaseChangeLog:
+  # Nsure 08 (NS-29, NS-30, NS-31): an endorsement is confirmed only against an immutable, unexpired preview of the
+  # policy revision it was priced on. A cover increase is decided by underwriting and then approved by a different
+  # person; the endorsement records the underwriting loading it kept and the rate version it was priced on.
+  - changeSet:
+      id: 266-endorsement-preview
+      author: nsure
+      changes:
+        - addColumn:
+            tableName: pol_endorsement
+            columns:
+              - column: {name: preview_ref, type: varchar(20)}
+              - column: {name: loading_percent, type: 'decimal(7,2)'}
+              - column: {name: rate_table_version, type: varchar(60)}
+              - column: {name: underwritten_by, type: varchar(100)}
+              - column: {name: underwritten_at, type: timestamp(6)}
+              - column: {name: underwriting_note, type: varchar(500)}
+        - createTable:
+            tableName: pol_endorsement_preview
+            columns:
+              - column: {name: id, type: bigint, autoIncrement: true, constraints: {primaryKey: true, nullable: false, primaryKeyName: pk_pol_endorsement_preview}}
+              - column: {name: record_ref, type: varchar(20), constraints: {nullable: false, unique: true, uniqueConstraintName: uk_pol_endorsement_preview_ref}}
+              - column: {name: policy_ref, type: varchar(20), constraints: {nullable: false}}
+              - column: {name: policy_revision, type: bigint, constraints: {nullable: false}}
+              - column: {name: request_hash, type: varchar(64), constraints: {nullable: false}}
+              - column: {name: preview_json, type: varchar(8000), constraints: {nullable: false}}
+              - column: {name: created_by, type: varchar(100), constraints: {nullable: false}}
+              - column: {name: created_at, type: timestamp(6), constraints: {nullable: false}}
+              - column: {name: expires_at, type: timestamp(6), constraints: {nullable: false}}
+              - column: {name: used_by, type: varchar(20)}
+        - createIndex:
+            tableName: pol_endorsement_preview
+            indexName: ix_pol_endorsement_preview_policy
+            columns:
+              - column: {name: policy_ref}
+  # NS-29: which cover changes a product allows. Null custom_cover_allowed means "a single-plan product may take a
+  # custom amount"; the limits bound a custom amount.
+  # NS-27: whether a term product's policies renew at the end of their term, and how far ahead they are proposed.
+  - changeSet:
+      id: 266-servicing-rule-renewal-cover
+      author: nsure
+      changes:
+        - addColumn:
+            tableName: prod_servicing_rule
+            columns:
+              - column: {name: renewal_allowed, type: boolean, defaultValueBoolean: false, constraints: {nullable: false}}
+              - column: {name: renewal_lead_days, type: int, defaultValueNumeric: 60, constraints: {nullable: false}}
+              - column: {name: custom_cover_allowed, type: boolean}
+              - column: {name: custom_cover_min, type: 'decimal(19,2)'}
+              - column: {name: custom_cover_max, type: 'decimal(19,2)'}
+        - sql:
+            sql: UPDATE prod_servicing_rule SET renewal_allowed = TRUE WHERE term_options IS NOT NULL;
+  # NS-27: an individual policy's renewal at the end of its term: proposed by the daily job from the contract term,
+  # accepted by the policyholder (consent with an expiry), approved by a second person, and applied on its
+  # effective date only. One renewal per policy and term end.
+  - changeSet:
+      id: 266-policy-renewal
+      author: nsure
+      changes:
+        - createTable:
+            tableName: pol_renewal
+            columns:
+              - column: {name: id, type: bigint, autoIncrement: true, constraints: {primaryKey: true, nullable: false, primaryKeyName: pk_pol_renewal}}
+              - column: {name: record_ref, type: varchar(20), constraints: {nullable: false, unique: true, uniqueConstraintName: uk_pol_renewal_ref}}
+              - column: {name: policy_ref, type: varchar(20), constraints: {nullable: false}}
+              - column: {name: term_end, type: date, constraints: {nullable: false}}
+              - column: {name: effective_date, type: date, constraints: {nullable: false}}
+              - column: {name: term_years, type: int, constraints: {nullable: false}}
+              - column: {name: new_cover_end, type: date, constraints: {nullable: false}}
+              - column: {name: sum_assured, type: 'decimal(19,2)', constraints: {nullable: false}}
+              - column: {name: old_premium, type: 'decimal(19,2)', constraints: {nullable: false}}
+              - column: {name: proposed_premium, type: 'decimal(19,2)', constraints: {nullable: false}}
+              - column: {name: loading_percent, type: 'decimal(7,2)'}
+              - column: {name: rate_table_version, type: varchar(60)}
+              - column: {name: basis, type: varchar(1000), constraints: {nullable: false}}
+              - column: {name: status, type: varchar(30), constraints: {nullable: false}}
+              - column: {name: consent_given_at, type: timestamp(6)}
+              - column: {name: consent_expires_on, type: date}
+              - column: {name: consent_evidence, type: varchar(300)}
+              - column: {name: consent_recorded_by, type: varchar(100)}
+              - column: {name: decided_by, type: varchar(100)}
+              - column: {name: decided_at, type: timestamp(6)}
+              - column: {name: decision_note, type: varchar(500)}
+              - column: {name: applied_at, type: timestamp(6)}
+              - column: {name: outcome_note, type: varchar(500)}
+              - column: {name: created_by, type: varchar(100), constraints: {nullable: false}}
+              - column: {name: created_at, type: timestamp(6), constraints: {nullable: false}}
+              - column: {name: row_version, type: bigint, defaultValueNumeric: 0, constraints: {nullable: false}}
+        - addUniqueConstraint:
+            tableName: pol_renewal
+            columnNames: policy_ref, term_end
+            constraintName: uk_pol_renewal_policy_term
+  # Effective-date work (renewal proposals and their application, scheduled endorsements, group renewals on the
+  # anniversary): one row per policy/action/revision key, so a repeated or concurrent run never does it twice.
+  # Failures retry with backoff and, after the last attempt, stay in the exception queue until a person resolves them.
+  - changeSet:
+      id: 266-due-work
+      author: nsure
+      changes:
+        - createTable:
+            tableName: svc_due_work
+            columns:
+              - column: {name: id, type: bigint, autoIncrement: true, constraints: {primaryKey: true, nullable: false, primaryKeyName: pk_svc_due_work}}
+              - column: {name: action_key, type: varchar(160), constraints: {nullable: false, unique: true, uniqueConstraintName: uk_svc_due_work_key}}
+              - column: {name: action, type: varchar(40), constraints: {nullable: false}}
+              - column: {name: subject_ref, type: varchar(40), constraints: {nullable: false}}
+              - column: {name: business_date, type: date, constraints: {nullable: false}}
+              - column: {name: status, type: varchar(20), constraints: {nullable: false}}
+              - column: {name: attempts, type: int, defaultValueNumeric: 0, constraints: {nullable: false}}
+              - column: {name: outcome, type: varchar(1000)}
+              - column: {name: next_attempt_at, type: timestamp(6)}
+              - column: {name: node, type: varchar(100)}
+              - column: {name: created_at, type: timestamp(6), constraints: {nullable: false}}
+              - column: {name: updated_at, type: timestamp(6), constraints: {nullable: false}}
+              - column: {name: resolved_by, type: varchar(100)}
+              - column: {name: resolved_at, type: timestamp(6)}
+        - createIndex:
+            tableName: svc_due_work
+            indexName: ix_svc_due_work_status
+            columns:
+              - column: {name: status}
+  # NS-28: a group renewal takes effect on the scheme anniversary, not on approval; a material rate change also needs
+  # an actuary's sign-off by someone other than the requester and the approver.
+  - changeSet:
+      id: 266-scheme-renewal-schedule
+      author: nsure
+      changes:
+        - addColumn:
+            tableName: grp_scheme_event
+            columns:
+              - column: {name: actuarial_by, type: varchar(100)}
+              - column: {name: actuarial_at, type: timestamp(6)}
+              - column: {name: actuarial_note, type: varchar(500)}
+              - column: {name: applied_at, type: timestamp(6)}

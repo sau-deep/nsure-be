@@ -78,7 +78,96 @@ public final class ServicingViews {
             // APPLY, APPROVAL, UNDERWRITING or IMPACT_REVIEW.
             String route,
             String holdReason,
-            List<String> documents) {
+            List<String> documents,
+            // NS-30: the underwriting loading the new premium keeps, the rate version it is priced on, and whose
+            // commission the change moves (none without an eligible intermediary).
+            BigDecimal loadingPercent,
+            String rateTableVersion,
+            String commissionBasis,
+            // NS-30: who must act before the change applies, in order (underwriting, then a second person).
+            List<String> approvals,
+            // NS-31: the immutable preview to confirm against, the policy revision it priced and when it expires.
+            String previewRef,
+            Long policyRevision,
+            LocalDateTime expiresAt,
+            // How long the preview stays valid, in seconds: a zone-free figure the screen can time on its own clock.
+            Long validSeconds) {
+
+        /** The same preview, fixed as a stored reference. */
+        public Preview stored(String ref, long revision, LocalDateTime expires, long seconds) {
+            return new Preview(type, effectiveDate, backdated, before, after, oldSumAssured, newSumAssured, oldPremium,
+                    newPremium, premiumAdjustment, commissionEffect, reinsuranceEffect, route, holdReason, documents,
+                    loadingPercent, rateTableVersion, commissionBasis, approvals, ref, revision, expires, seconds);
+        }
+    }
+
+    /** NS-29: the cover changes the policy's own product allows, and the labels of the endorsement types. */
+    public record EndorsementOptions(
+            String product,
+            String currentPlan,
+            BigDecimal currentSumAssured,
+            List<PlanOption> plans,
+            boolean customCoverAllowed,
+            BigDecimal customCoverMin,
+            BigDecimal customCoverMax,
+            BigDecimal loadingPercent,
+            List<TypeOption> types) {
+    }
+
+    public record PlanOption(String name, BigDecimal coverAmount, BigDecimal premium, boolean current) {
+    }
+
+    public record TypeOption(String code, String label) {
+    }
+
+    /** NS-27: an individual policy's renewal, from proposal to the day it applies. */
+    public record RenewalView(
+            String ref,
+            String policyRef,
+            String customerName,
+            String product,
+            String plan,
+            LocalDate termEnd,
+            LocalDate effectiveDate,
+            int termYears,
+            LocalDate newCoverEnd,
+            BigDecimal sumAssured,
+            BigDecimal oldPremium,
+            BigDecimal proposedPremium,
+            BigDecimal loadingPercent,
+            String rateTableVersion,
+            String basis,
+            String status,
+            LocalDateTime consentGivenAt,
+            LocalDate consentExpiresOn,
+            String consentEvidence,
+            String consentRecordedBy,
+            String decidedBy,
+            LocalDateTime decidedAt,
+            String decisionNote,
+            LocalDateTime appliedAt,
+            String outcomeNote) {
+    }
+
+    /** A unit of effective-date work and what became of it (the exception queue lists FAILED and EXCEPTION). */
+    public record DueWorkView(
+            Long id,
+            String actionKey,
+            String action,
+            String subjectRef,
+            LocalDate businessDate,
+            String status,
+            int attempts,
+            String outcome,
+            LocalDateTime nextAttemptAt,
+            String node,
+            LocalDateTime updatedAt,
+            String resolvedBy,
+            LocalDateTime resolvedAt) {
+    }
+
+    /** What one run of the due work did. */
+    public record DueRun(LocalDate businessDate, int done, int skipped, int failed, List<String> refs) {
     }
 
     public record EndorsementView(
@@ -106,7 +195,15 @@ public final class ServicingViews {
             String decidedBy,
             LocalDateTime decidedAt,
             String decisionNote,
-            LocalDateTime appliedAt) {
+            LocalDateTime appliedAt,
+            // NS-30/31: the preview confirmed, the loading kept, and the underwriter before the approver.
+            String previewRef,
+            BigDecimal loadingPercent,
+            String rateTableVersion,
+            String underwrittenBy,
+            LocalDateTime underwrittenAt,
+            String underwritingNote,
+            String typeLabel) {
     }
 
     public record BenefitRuleView(

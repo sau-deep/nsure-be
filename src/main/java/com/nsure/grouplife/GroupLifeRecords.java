@@ -143,6 +143,15 @@ public final class GroupLifeRecords {
         @org.hibernate.annotations.JdbcTypeCode(org.hibernate.type.SqlTypes.LONGVARCHAR)
         @Column(name = "impact_detail")
         String impactDetail;
+        /** NS-28: the actuary who signed off a material renewal rate change, and when the renewal took effect. */
+        @Column(name = "actuarial_by", length = 100)
+        String actuarialBy;
+        @Column(name = "actuarial_at")
+        LocalDateTime actuarialAt;
+        @Column(name = "actuarial_note", length = 500)
+        String actuarialNote;
+        @Column(name = "applied_at")
+        LocalDateTime appliedAt;
     }
 
     /** A borrower's loan under a lender's group credit scheme, with its certificate (NS-GL06-001). */

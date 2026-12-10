@@ -26,9 +26,18 @@ nsure:
   # NS-GL02-002: most group tests predate second-person category approval; CategoryAmendmentApprovalTest switches it on.
   group:
     category-amendment-approval: false
+    # Nsure 08 (NS-28): most group tests predate anniversary-dated renewals; RenewalEndorsementLifecycleTest
+    # switches them on (on by default).
+    renewal:
+      on-anniversary: false
   # NS-IL03-005: most tests predate second-person benefit rule approval; GapClosureApiTest switches it on.
   servicing:
     benefit-rule-approval: false
+    # Nsure 08 (NS-30, NS-31): most servicing tests confirm endorsements without a stored preview and apply a cover
+    # increase on the underwriter's decision; RenewalEndorsementLifecycleTest switches both controls on (on by default).
+    endorsement:
+      preview-required: false
+      independent-approval: false
   # NS-SH01-005: most tests replace mandates directly; GapClosureApiTest switches the verified change flow on.
   collections:
     payment-detail-verification: false

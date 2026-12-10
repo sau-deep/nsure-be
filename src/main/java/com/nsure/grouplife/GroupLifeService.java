@@ -84,6 +84,23 @@ public class GroupLifeService {
         this.mapper = mapper;
     }
 
+    /**
+     * NS-28: an approved rate-change renewal takes effect on the scheme anniversary (the due-work run applies it then),
+     * never on approval; the current policy year keeps its rates until then. Off only for legacy tests.
+     */
+    @org.springframework.beans.factory.annotation.Value("${nsure.group.renewal.on-anniversary:true}")
+    boolean renewOnAnniversary = true;
+    /** NS-28: a rate change of at least this size (up or down, percent) also needs an actuary's sign-off. */
+    @org.springframework.beans.factory.annotation.Value("${nsure.group.renewal.actuarial-threshold-percent:25}")
+    BigDecimal actuarialThreshold = BigDecimal.valueOf(25);
+    /** NS-28: the largest rate change a renewal request may carry, either way (a cut cannot reach 100%). */
+    @org.springframework.beans.factory.annotation.Value("${nsure.group.renewal.max-rate-change-percent:90}")
+    BigDecimal maxRateChange = BigDecimal.valueOf(90);
+
+    static final String AWAITING_ACTUARIAL = "AWAITING_ACTUARIAL";
+    static final String SCHEDULED = "SCHEDULED";
+    static final String APPLIED = "APPLIED";
+
     /** Renewal application (WP g, NS-GL05-005): category versions and scheme-year records. */
     private com.nsure.group.SchemeRenewalService renewals;
 
@@ -416,6 +433,18 @@ public class GroupLifeService {
             impact.put("nextRenewalDate", s.getRenewalDate().plusYears(1));
             impact.put("rateChangePercent", rateChangePercent == null ? BigDecimal.ZERO : rateChangePercent);
             impact.put("comparison", lifecycle.renewalComparison(s, rateChangePercent));
+            boolean actuarial = materialRateChange(rateChangePercent);
+            impact.put("actuarialSignOffRequired", actuarial);
+            impact.put("actuarialThresholdPercent", actuarialThreshold);
+            if (renewOnAnniversary) {
+                notes.add("The renewal takes effect on the anniversary, " + s.getRenewalDate() + "; the current year"
+                        + " keeps its rates until then.");
+            }
+            if (actuarial) {
+                notes.add("A rate change of " + rateChangePercent.stripTrailingZeros().toPlainString() + "% is at or"
+                        + " beyond " + actuarialThreshold.stripTrailingZeros().toPlainString() + "%: an actuary must sign"
+                        + " it off after approval.");
+            }
             notes.add("Policy year " + s.getPolicyYear() + " ends " + s.getRenewalDate() + "; year "
                     + (s.getPolicyYear() + 1) + " follows with no gap or overlap.");
             notes.add("Approved income-protection claims in payment continue across the renewal.");
@@ -502,9 +531,45 @@ public class GroupLifeService {
             throw new IllegalArgumentException("REACTIVATION".equals(type) ? schemeRef + " is not suspended."
                     : schemeRef + " is suspended; reactivate it first.");
         }
-        if (em.createQuery("select count(e) from SchemeEvent e where e.schemeRef = :ref and e.status = 'PENDING'",
-                Long.class).setParameter("ref", schemeRef).getSingleResult() > 0) {
+        if (em.createQuery("select count(e) from SchemeEvent e where e.schemeRef = :ref and e.status in :open",
+                Long.class).setParameter("ref", schemeRef)
+                .setParameter("open", Set.of("PENDING", AWAITING_ACTUARIAL)).getSingleResult() > 0) {
             throw new ConflictException(schemeRef + " already has a request awaiting a decision.");
+        }
+        if ("RENEWAL".equals(type)) {
+            // NS-28: one renewal per anniversary; the scheduled one applies on its date.
+            if (em.createQuery("select count(e) from SchemeEvent e where e.schemeRef = :ref and e.eventType = 'RENEWAL'"
+                    + " and e.status = :s", Long.class).setParameter("ref", schemeRef).setParameter("s", SCHEDULED)
+                    .getSingleResult() > 0) {
+                throw new ConflictException(schemeRef + " already has a renewal scheduled for " + s.getRenewalDate()
+                        + ".");
+            }
+            String asked = optional(body, "effectiveDate");
+            if (asked != null) {
+                LocalDate date;
+                try {
+                    date = LocalDate.parse(asked.trim());
+                } catch (java.time.format.DateTimeParseException ex) {
+                    throw new IllegalArgumentException("The effective date must be a valid date (yyyy-mm-dd).");
+                }
+                if (!date.equals(s.getRenewalDate())) {
+                    throw new IllegalArgumentException("A renewal takes effect on the scheme anniversary, "
+                            + s.getRenewalDate() + ", not " + date + ".");
+                }
+            }
+            String rate = optional(body, "rateChangePercent");
+            if (rate != null) {
+                BigDecimal change;
+                try {
+                    change = new BigDecimal(rate.trim());
+                } catch (NumberFormatException ex) {
+                    throw new IllegalArgumentException("The rate change must be a percentage, such as 5 or -10.");
+                }
+                if (change.abs().compareTo(maxRateChange) > 0) {
+                    throw new IllegalArgumentException("A renewal rate change must be within ±"
+                            + maxRateChange.stripTrailingZeros().toPlainString() + "%.");
+                }
+            }
         }
         LocalDate effective = effective(s, type, optional(body, "effectiveDate"));
         if (!"RENEWAL".equals(type) && effective.isBefore(s.getInceptionDate())) {
@@ -571,6 +636,14 @@ public class GroupLifeService {
         GroupScheme s = scheme(e.schemeRef);
         em.lock(s, jakarta.persistence.LockModeType.PESSIMISTIC_WRITE);
         String actor = user.getUsername();
+        if ("RENEWAL".equals(e.eventType) && renewOnAnniversary) {
+            // NS-28: approval schedules the renewal for the anniversary; a material rate change first goes to an
+            // actuary. The current year's rates and premium are untouched until the renewal date.
+            e.status = materialRateChange(e.rateChangePercent) ? AWAITING_ACTUARIAL : SCHEDULED;
+            audit.record(actor, "Scheme renewal approved", "Scheme", s.getRef(), ref + (SCHEDULED.equals(e.status)
+                    ? " scheduled for " + e.effectiveDate : " awaits actuarial sign-off") + ": " + e.decisionNote);
+            return eventView(e);
+        }
         switch (e.eventType) {
             case "RENEWAL" -> {
                 // NS-GL05-005: the rate change applies to every category from the renewal date (dated versions).
@@ -621,6 +694,99 @@ public class GroupLifeService {
         audit.record(actor, "Scheme " + e.eventType.toLowerCase(Locale.ROOT) + " approved", "Scheme",
                 s.getRef(), ref + ": " + e.decisionNote);
         return eventView(e);
+    }
+
+    /** NS-28: a rate change at or beyond the actuarial threshold, up or down. */
+    boolean materialRateChange(BigDecimal ratePercent) {
+        return ratePercent != null && actuarialThreshold != null && actuarialThreshold.signum() > 0
+                && ratePercent.abs().compareTo(actuarialThreshold) >= 0;
+    }
+
+    /**
+     * NS-28 {approve, note}: an actuary (the rate publishing authority) signs off a material renewal rate change. The
+     * actuary is neither the requester nor the approver. Approval schedules the renewal for the anniversary.
+     */
+    @Transactional
+    public Map<String, Object> actuarialDecision(String ref, JsonNode body) {
+        AppUser user = user("PUBLISH_RATE_TABLE");
+        SchemeEvent e = em.createQuery("select e from SchemeEvent e where e.ref = :ref", SchemeEvent.class)
+                .setParameter("ref", ref).setLockMode(jakarta.persistence.LockModeType.PESSIMISTIC_WRITE)
+                .getResultStream().findFirst()
+                .orElseThrow(() -> new NotFoundException("Request " + ref + " not found"));
+        if (!AWAITING_ACTUARIAL.equals(e.status)) {
+            throw new ConflictException(ref + " is " + e.status.toLowerCase(Locale.ROOT).replace('_', ' ')
+                    + "; only a renewal awaiting actuarial sign-off can be signed off.");
+        }
+        if (user.getUsername().equalsIgnoreCase(e.requestedBy) || user.getUsername().equalsIgnoreCase(e.decidedBy)) {
+            throw new NoAuthorizationException("You requested or approved " + ref
+                    + ", so another actuary must sign off the rate change.");
+        }
+        String note = required(body, "note");
+        if (note.length() < 5) {
+            throw new IllegalArgumentException("Give the actuarial basis for the decision.");
+        }
+        e.actuarialBy = user.getUsername();
+        e.actuarialAt = LocalDateTime.now();
+        e.actuarialNote = note.length() <= 500 ? note : note.substring(0, 500);
+        e.status = body.path("approve").asBoolean(false) ? SCHEDULED : "REJECTED";
+        audit.record(user.getUsername(), "Renewal rate change " + (SCHEDULED.equals(e.status) ? "signed off"
+                : "rejected") + " by actuary", "Scheme", e.schemeRef, ref + " (" + e.rateChangePercent + "%): " + note);
+        return eventView(e);
+    }
+
+    /** NS-28: scheduled renewals whose anniversary has come. */
+    @Transactional(readOnly = true)
+    public List<String> dueScheduledRenewals(LocalDate today) {
+        return em.createQuery("select e.ref from SchemeEvent e where e.eventType = 'RENEWAL' and e.status = :s"
+                        + " and e.effectiveDate <= :today order by e.effectiveDate, e.id", String.class)
+                .setParameter("s", SCHEDULED).setParameter("today", today).getResultList();
+    }
+
+    /**
+     * NS-28: applies a scheduled renewal on the anniversary, in the caller's transaction under the scheme lock: the
+     * new rates start with the new policy year and earlier months keep their dated rates. Only an approved (and where
+     * material, actuarially signed-off) renewal for this anniversary is applied; anything else is refused.
+     */
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+    public String applyScheduledRenewal(String ref, String actor) {
+        SchemeEvent e = em.createQuery("select e from SchemeEvent e where e.ref = :ref", SchemeEvent.class)
+                .setParameter("ref", ref).getResultStream().findFirst()
+                .orElseThrow(() -> new NotFoundException("Request " + ref + " not found"));
+        GroupScheme s = scheme(e.schemeRef);
+        em.lock(s, jakarta.persistence.LockModeType.PESSIMISTIC_WRITE);
+        em.refresh(e, jakarta.persistence.LockModeType.PESSIMISTIC_WRITE);
+        if (!SCHEDULED.equals(e.status)) {
+            return ref + " is " + e.status.toLowerCase(Locale.ROOT) + "; nothing to do";
+        }
+        if (e.effectiveDate.isAfter(com.nsure.common.BusinessTime.today())) {
+            return ref + " is not due until " + e.effectiveDate;
+        }
+        if (materialRateChange(e.rateChangePercent) && e.actuarialBy == null) {
+            throw new ConflictException(ref + " changes rates by " + e.rateChangePercent
+                    + "% without an actuary's sign-off; it was not applied.");
+        }
+        if (!e.effectiveDate.equals(s.getRenewalDate())) {
+            throw new ConflictException(ref + " was approved for the anniversary of " + e.effectiveDate + " but "
+                    + s.getRef() + " now renews on " + s.getRenewalDate() + "; it was not applied.");
+        }
+        if (!"ACTIVE".equals(s.getStatus())) {
+            throw new ConflictException(s.getRef() + " is " + s.getStatus().toLowerCase(Locale.ROOT) + "; renewal "
+                    + ref + " was not applied.");
+        }
+        renewals.renewByRateChange(s, e.rateChangePercent, ref, actor);
+        e.status = APPLIED;
+        e.appliedAt = LocalDateTime.now();
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("schemeRef", s.getRef());
+        data.put("policyYear", s.getPolicyYear());
+        data.put("renewalDate", s.getRenewalDate().toString());
+        data.put("rateChangePercent", e.rateChangePercent == null ? BigDecimal.ZERO : e.rateChangePercent);
+        if (s.getBrokerRef() != null) {
+            data.put("intermediaryRef", s.getBrokerRef());
+        }
+        outbox.publish(Events.SCHEME_RENEWED, s.getRef(), data, actor);
+        audit.record(actor, "Scheme renewal applied", "Scheme", s.getRef(), ref + " from " + e.effectiveDate);
+        return ref + " renewed " + s.getRef() + " from " + e.effectiveDate;
     }
 
     // ── workspace views: master-policy timeline, resolved rules, bordereau history ─────────────────
@@ -883,6 +1049,11 @@ public class GroupLifeService {
         v.put("decidedBy", e.decidedBy);
         v.put("decisionNote", e.decisionNote);
         v.put("targetSchemeRef", e.targetSchemeRef);
+        v.put("actuarialBy", e.actuarialBy);
+        v.put("actuarialAt", e.actuarialAt);
+        v.put("actuarialNote", e.actuarialNote);
+        v.put("appliedAt", e.appliedAt);
+        v.put("actuarialSignOffRequired", "RENEWAL".equals(e.eventType) && materialRateChange(e.rateChangePercent));
         try {
             v.put("impactDetail", e.impactDetail == null ? null : mapper.readTree(e.impactDetail));
         } catch (com.fasterxml.jackson.core.JsonProcessingException ex) {

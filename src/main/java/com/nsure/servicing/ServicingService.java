@@ -116,6 +116,26 @@ public class ServicingService {
     /** NS-IL03-005: benefit rule changes need a second person's approval ({@code nsure.servicing.benefit-rule-approval}). */
     private final boolean benefitRuleApproval;
 
+    /** Approved, waiting for its effective date; the due-work run applies it then (Nsure 08). */
+    static final String SCHEDULED = "SCHEDULED";
+
+    /** NS-31: a confirmation must name a stored, unexpired preview of the same request on the same policy revision. */
+    @org.springframework.beans.factory.annotation.Value("${nsure.servicing.endorsement.preview-required:true}")
+    boolean previewRequired = true;
+    @org.springframework.beans.factory.annotation.Value("${nsure.servicing.endorsement.preview-minutes:30}")
+    int previewMinutes = 30;
+    /**
+     * NS-30: a change of cover or plan is never applied on the requester's word alone, and a cover increase accepted by
+     * underwriting is then approved by a second, different person.
+     */
+    @org.springframework.beans.factory.annotation.Value("${nsure.servicing.endorsement.independent-approval:true}")
+    boolean independentApproval = true;
+    /** NS-29: bounds for a custom sum assured where the product's servicing rule sets none. */
+    @org.springframework.beans.factory.annotation.Value("${nsure.servicing.custom-cover.default-min:1000}")
+    BigDecimal defaultCustomMin = BigDecimal.valueOf(1000);
+    @org.springframework.beans.factory.annotation.Value("${nsure.servicing.custom-cover.default-max-multiple:10}")
+    BigDecimal defaultCustomMaxMultiple = BigDecimal.TEN;
+
     public ServicingService(EntityManager em, PlatformSecurityContext security, Outbox outbox,
             ReferenceNumbers numbers, EvidenceChain audit, WorkflowHistory history, PolicyWorkflow workflow,
             RateTableService rates, ObjectMapper mapper, com.nsure.collections.BillingService billing,
@@ -209,10 +229,18 @@ public class ServicingService {
                 .setParameter("today", today)
                 .setParameter("live", PolicyWorkflow.IN_FORCE)
                 .getResultList()) {
-            workflow.terminate(policy.getRef(), "EXPIRY", "Cover ended on " + policy.getCoverEndDate()
-                    + (policy.getTermYears() == null ? "" : ": the " + policy.getTermYears()
+            // NS-27: a term that ends with a contractual maturity benefit matures; any other term expires. A renewal
+            // approved for the term has already extended the cover end date, so it never reaches here.
+            boolean matures = benefitRules(policy.getProduct()).stream().anyMatch(r -> MATURITY.equals(r.benefitType));
+            workflow.terminate(policy.getRef(), matures ? "MATURITY" : "EXPIRY", "Cover ended on "
+                    + policy.getCoverEndDate() + (policy.getTermYears() == null ? "" : ": the " + policy.getTermYears()
                             + "-year term or the cessation age, whichever came first"),
                     policy.getCoverEndDate().plusDays(1), actor);
+            em.createQuery("update PolicyRenewal r set r.status = 'LAPSED', r.outcomeNote = :note"
+                            + " where r.policyRef = :ref and r.status in ('PROPOSED', 'ACCEPTED')")
+                    .setParameter("note", "The term ended on " + policy.getCoverEndDate() + " before the renewal was"
+                            + " accepted and approved.")
+                    .setParameter("ref", policy.getRef()).executeUpdate();
             ended.add(policy.getRef());
         }
         return new ServicingViews.RunResult(ended.size(), ended);
@@ -409,11 +437,48 @@ public class ServicingService {
 
     // ── endorsements (NS-IL03-002/003) ────────────────────────────────────────────────────────────
 
-    /** What the endorsement would do. Nothing is stored or changed. */
-    @Transactional(readOnly = true)
+    /**
+     * What the endorsement would do. The policy is not changed; the preview itself is stored (NS-31) so the
+     * confirmation can be bound to exactly what was shown, on the policy revision it was priced on.
+     */
+    @Transactional
     public ServicingViews.Preview preview(String policyRef, JsonNode body) {
         AppUser user = user("MANAGE_SERVICING");
-        return plan(workflow.policy(policyRef), body, user).preview;
+        InsurancePolicy policy = workflow.policy(policyRef);
+        Plan plan = plan(policy, body, user);
+        ServicingRecords.EndorsementPreview stored = new ServicingRecords.EndorsementPreview();
+        stored.ref = numbers.next("EPV-", 6, () -> 0);
+        stored.policyRef = policyRef;
+        stored.policyRevision = policy.getRowVersion();
+        stored.requestHash = requestHash(plan.changes);
+        stored.createdBy = user.getUsername();
+        stored.createdAt = LocalDateTime.now();
+        stored.expiresAt = stored.createdAt.plusMinutes(previewMinutes);
+        ServicingViews.Preview shown = plan.preview.stored(stored.ref, stored.policyRevision, stored.expiresAt,
+                previewMinutes * 60L);
+        try {
+            stored.previewJson = clip(mapper.writeValueAsString(shown), 8000);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException ex) {
+            throw new IllegalStateException(ex);
+        }
+        em.persist(stored);
+        return shown;
+    }
+
+    /** NS-29: the plans of the policy's own product, whether a custom amount is allowed, and readable type labels. */
+    @Transactional(readOnly = true)
+    public ServicingViews.EndorsementOptions options(String policyRef) {
+        user("READ_SERVICING");
+        InsurancePolicy policy = workflow.policy(policyRef);
+        BigDecimal loading = retainedLoading(policy);
+        List<ServicingViews.PlanOption> plans = productPlans(policy.getProduct()).stream()
+                .map(t -> new ServicingViews.PlanOption(t.getName(), Money.of(BigDecimal.valueOf(t.getCoverAmount())),
+                        Money.of(BigDecimal.valueOf(t.getPremium())), t.getName().equals(policy.getTier())))
+                .toList();
+        BigDecimal[] custom = customCoverRange(policy);
+        return new ServicingViews.EndorsementOptions(policy.getProduct(), policy.getTier(), policy.getAmount(), plans,
+                custom != null, custom == null ? null : custom[0], custom == null ? null : custom[1], loading,
+                TYPES.stream().map(t -> new ServicingViews.TypeOption(t, typeLabel(t))).toList());
     }
 
     /** Requests the endorsement: applied at once, or held for the review its preview named. */
@@ -422,10 +487,23 @@ public class ServicingService {
         AppUser user = user("MANAGE_SERVICING");
         InsurancePolicy policy = workflow.policy(policyRef);
         em.lock(policy, jakarta.persistence.LockModeType.PESSIMISTIC_WRITE);
+        // NS-31: the preview is checked first, so a used, expired or stale preview is refused as such (409) before the
+        // change is planned again; the planned change must then be the one previewed.
+        String previewRef = optional(body, "previewRef");
+        ServicingRecords.EndorsementPreview bound = previewRequired || previewRef != null
+                ? lockFreshPreview(policy, previewRef) : null;
         Plan plan = plan(policy, body, user);
         String reason = required(body, "reason", 500);
         if (reason.length() < 5) {
             throw new IllegalArgumentException("Give the reason for the change.");
+        }
+        if (bound != null) {
+            if (!bound.requestHash.equals(requestHash(plan.changes))) {
+                throw new ConflictException("The change is not the one previewed in " + bound.ref
+                        + "; preview the change again.");
+            }
+            bound.usedBy = "pending";
+            previewRef = bound.ref;
         }
         ServicingViews.Preview p = plan.preview;
         Endorsement e = new Endorsement();
@@ -446,6 +524,9 @@ public class ServicingService {
         e.commissionEffect = p.commissionEffect();
         e.reinsuranceEffect = p.reinsuranceEffect();
         e.holdReason = p.holdReason();
+        e.previewRef = previewRef;
+        e.loadingPercent = p.loadingPercent();
+        e.rateTableVersion = p.rateTableVersion();
         e.requestedBy = user.getUsername();
         e.requestedAt = LocalDateTime.now();
         e.status = switch (p.route()) {
@@ -454,9 +535,20 @@ public class ServicingService {
             case "IMPACT_REVIEW" -> IMPACT_REVIEW;
             default -> PENDING_APPROVAL;
         };
+        if (APPLIED.equals(e.status) && e.effectiveDate.isAfter(com.nsure.common.BusinessTime.today())) {
+            // Nsure 08: a future-dated change waits for its date; the due-work run applies it then.
+            e.status = SCHEDULED;
+        }
         em.persist(e);
+        if (previewRef != null) {
+            em.createQuery("update EndorsementPreview p set p.usedBy = :e where p.ref = :ref")
+                    .setParameter("e", e.ref).setParameter("ref", previewRef).executeUpdate();
+        }
         if (APPLIED.equals(e.status)) {
             apply(policy, e, plan.changes, user.getUsername());
+        } else if (SCHEDULED.equals(e.status)) {
+            audit.record(user.getUsername(), "Endorsement scheduled", "Policy", policyRef,
+                    e.ref + " " + e.type + " applies on " + e.effectiveDate);
         } else {
             audit.record(user.getUsername(), "Endorsement held: " + e.status, "Policy", policyRef,
                     e.ref + " " + e.type + ": " + e.holdReason);
@@ -496,18 +588,34 @@ public class ServicingService {
         if (note.length() < 5) {
             throw new IllegalArgumentException("Give a note for the decision.");
         }
+        if (PENDING_APPROVAL.equals(e.status) && user.getUsername().equalsIgnoreCase(e.underwrittenBy)) {
+            // NS-30: the approval after underwriting is independent of the underwriter.
+            throw new NoAuthorizationException("You underwrote " + ref + ", so someone else must approve it.");
+        }
         InsurancePolicy policy = workflow.policy(e.policyRef);
         em.lock(policy, jakarta.persistence.LockModeType.PESSIMISTIC_WRITE);
-        if (REFERRED_UNDERWRITING.equals(e.status) && body.path("approve").asBoolean(false)) {
+        boolean approve = body.path("approve").asBoolean(false);
+        if (REFERRED_UNDERWRITING.equals(e.status) && approve) {
             // NS-IL03-003: a risk increase is approved only within the underwriter's authority (total cover after it).
             BigDecimal added = e.newSumAssured != null && e.oldSumAssured != null
                     ? e.newSumAssured.subtract(e.oldSumAssured) : BigDecimal.ZERO;
             underwriting.getObject().requireAuthority(user, policy.getCustomerRef(), added);
+            if (independentApproval) {
+                // NS-30: underwriting accepts the risk; a different person then approves the change itself.
+                e.underwrittenBy = user.getUsername();
+                e.underwrittenAt = LocalDateTime.now();
+                e.underwritingNote = note;
+                e.status = PENDING_APPROVAL;
+                e.holdReason = "Accepted by underwriting (" + user.getUsername() + "); a second person must approve"
+                        + " the change before it applies.";
+                audit.record(user.getUsername(), "Endorsement underwritten", "Policy", e.policyRef, ref + ": " + note);
+                return endorsementView(e, policy);
+            }
         }
         e.decidedBy = user.getUsername();
         e.decidedAt = LocalDateTime.now();
         e.decisionNote = note;
-        if (body.path("approve").asBoolean(false)) {
+        if (approve) {
             JsonNode changes;
             try {
                 changes = mapper.readTree(e.changesJson);
@@ -516,9 +624,23 @@ public class ServicingService {
             }
             // The policy may have changed since the request: plan it again against what is true now.
             Plan plan = plan(policy, changes, null);
+            if (previewRequired && (plan.preview.newPremium().compareTo(e.newPremium) != 0
+                    || plan.preview.newSumAssured().compareTo(e.newSumAssured) != 0)) {
+                // NS-31: what is approved is what was previewed; a changed price needs a new request.
+                throw new ConflictException(ref + " was priced at " + Money.text(e.newPremium) + " for "
+                        + Money.text(e.newSumAssured) + ", but the policy has changed and it would now be "
+                        + Money.text(plan.preview.newPremium()) + " for " + Money.text(plan.preview.newSumAssured())
+                        + ". Reject it and request the change again.");
+            }
             e.newPremium = plan.preview.newPremium();
             e.newSumAssured = plan.preview.newSumAssured();
             e.afterSummary = plan.preview.after();
+            if (e.effectiveDate.isAfter(com.nsure.common.BusinessTime.today())) {
+                e.status = SCHEDULED;
+                audit.record(user.getUsername(), "Endorsement approved and scheduled", "Policy", e.policyRef,
+                        ref + " applies on " + e.effectiveDate + ": " + note);
+                return endorsementView(e, policy);
+            }
             e.status = APPLIED;
             apply(policy, e, changes, user.getUsername());
         } else {
@@ -542,7 +664,14 @@ public class ServicingService {
             throw new IllegalArgumentException("type must be one of " + String.join(", ", TYPES) + ".");
         }
         LocalDate today = com.nsure.common.BusinessTime.today();
-        LocalDate effective = optional(body, "effectiveDate") == null ? today : LocalDate.parse(optional(body, "effectiveDate"));
+        LocalDate effective;
+        try {
+            effective = optional(body, "effectiveDate") == null ? today
+                    : LocalDate.parse(optional(body, "effectiveDate"));
+        } catch (java.time.format.DateTimeParseException ex) {
+            // NS-31: an invalid date is refused in words, never as a server error.
+            throw new IllegalArgumentException("The effective date must be a valid date (yyyy-mm-dd).");
+        }
         boolean backdated = effective.isBefore(today);
         ServicingRule rule = servicingRule(policy.getProduct());
         if (requester != null) {
@@ -573,6 +702,9 @@ public class ServicingService {
         String before;
         String after;
         boolean riskIncrease = false;
+        boolean coverChange = false;
+        BigDecimal loading = null;
+        String rateVersion = null;
         com.fasterxml.jackson.databind.node.ObjectNode changes = mapper.createObjectNode();
         changes.put("type", type);
         changes.put("effectiveDate", effective.toString());
@@ -621,43 +753,73 @@ public class ServicingService {
                 changes.put("newCustomerRef", owner.getRef());
             }
             case SUM_ASSURED -> {
+                // NS-29/30: a plan of the policy's own product, or a custom amount where the product allows one,
+                // priced from the plan's rates on the effective date with the underwriting loading kept.
                 String tierName = optional(body, "tier");
-                if (tierName != null) {
-                    CoverTier tier = tier(policy.getProduct(), tierName);
-                    newSa = Money.of(BigDecimal.valueOf(tier.getCoverAmount()));
-                    // The other lives keep their premiums; the plan's own premium moves with the tier.
-                    BigDecimal otherLives = lives(policy).stream()
-                            .filter(l -> l.isActiveLife() && !l.isMainInsured())
-                            .map(PolicyLifeCover::getMonthlyPremium).reduce(BigDecimal.ZERO, BigDecimal::add);
-                    // A plan priced at its flat premium moves to the new plan's premium; a rated or loaded premium
-                    // moves in proportion to the cover, so its loading is kept.
-                    BigDecimal main = oldPremium.subtract(otherLives);
-                    boolean flat = policy.getTier() != null && em.createQuery("select t from CoverTier t where"
-                                    + " t.product.name = :product and t.name = :tier", CoverTier.class)
-                            .setParameter("product", policy.getProduct()).setParameter("tier", policy.getTier())
-                            .getResultStream().findFirst()
-                            .map(t -> main.compareTo(Money.of(BigDecimal.valueOf(t.getPremium()))) == 0).orElse(false);
-                    newPremium = (flat || oldSa.signum() == 0 ? Money.of(BigDecimal.valueOf(tier.getPremium()))
-                            : main.multiply(newSa).divide(oldSa, 2, RoundingMode.HALF_UP)).add(otherLives);
-                    changes.put("tier", tier.getName());
-                    before = "Plan " + (policy.getTier() == null ? "—" : policy.getTier()) + ", sum assured "
-                            + Money.text(oldSa);
-                    after = "Plan " + tier.getName() + ", sum assured " + Money.text(newSa);
-                } else {
-                    newSa = Money.of(new BigDecimal(required(body, "amount", 20)));
-                    if (newSa.signum() <= 0) {
-                        throw new IllegalArgumentException("The sum assured must be above zero.");
-                    }
-                    newPremium = oldSa.signum() == 0 ? oldPremium
-                            : oldPremium.multiply(newSa).divide(oldSa, 2, RoundingMode.HALF_UP);
-                    changes.put("amount", newSa.toPlainString());
-                    before = "Sum assured " + Money.text(oldSa);
-                    after = "Sum assured " + Money.text(newSa);
+                String amountText = optional(body, "amount");
+                if (tierName != null && amountText != null) {
+                    throw new IllegalArgumentException("Choose a plan or enter a new amount, not both.");
                 }
-                if (newSa.compareTo(oldSa) == 0) {
+                if (tierName == null && amountText == null) {
+                    throw new IllegalArgumentException("Choose a plan of " + policy.getProduct()
+                            + " or enter the new sum assured.");
+                }
+                loading = retainedLoading(policy);
+                BigDecimal factor = BigDecimal.ONE.add(loading.divide(HUNDRED, 6, RoundingMode.HALF_UP));
+                BigDecimal riders = activeRiderPremium(policy);
+                CoverTier basis;
+                BigDecimal custom = null;
+                if (tierName != null) {
+                    basis = tier(policy.getProduct(), tierName);
+                    if (basis.getName().equals(policy.getTier())) {
+                        throw new IllegalArgumentException("The policy is already on the " + basis.getName() + " plan.");
+                    }
+                    newSa = Money.of(BigDecimal.valueOf(basis.getCoverAmount()));
+                    changes.put("tier", basis.getName());
+                } else {
+                    BigDecimal[] range = customCoverRange(policy);
+                    if (range == null) {
+                        throw new IllegalArgumentException(policy.getProduct() + " offers fixed plans only: choose one of"
+                                + " its plans instead of an amount.");
+                    }
+                    try {
+                        custom = Money.of(new BigDecimal(amountText.replace(",", "")));
+                    } catch (NumberFormatException ex) {
+                        throw new IllegalArgumentException("Enter the new sum assured as an amount, such as 150000.");
+                    }
+                    if (custom.compareTo(range[0]) < 0 || custom.compareTo(range[1]) > 0) {
+                        throw new IllegalArgumentException("The sum assured for " + policy.getProduct() + " must be from "
+                                + Money.text(range[0]) + " to " + Money.text(range[1]) + ".");
+                    }
+                    newSa = custom;
+                    basis = pricingPlan(policy);
+                    changes.put("amount", newSa.toPlainString());
+                }
+                Priced priced = priceOnPlan(policy, basis, effective, custom);
+                newPremium = priced.base().multiply(factor).add(riders);
+                rateVersion = priced.version();
+                changes.set("lines", priced.lines());
+                changes.put("loadingPercent", loading.toPlainString());
+                if (rateVersion != null) {
+                    changes.put("rateTableVersion", rateVersion);
+                }
+                if (newSa.compareTo(oldSa) == 0 && tierName == null) {
                     throw new IllegalArgumentException("That is already the policy's sum assured.");
                 }
-                riskIncrease = newSa.compareTo(oldSa) > 0;
+                String loadText = loading.signum() == 0 ? ""
+                        : " (incl. " + loading.stripTrailingZeros().toPlainString() + "% underwriting loading)";
+                before = "Plan " + (policy.getTier() == null ? "—" : policy.getTier()) + ", sum assured "
+                        + Money.text(oldSa) + ", premium " + Money.text(oldPremium);
+                after = "Plan " + basis.getName() + (custom == null ? "" : " (custom cover)") + ", sum assured "
+                        + Money.text(newSa) + ", premium " + Money.text(Money.of(newPremium)) + loadText;
+                // NS-30: an increase over the smallest cover on record for the main life is a cover increase,
+                // whatever the policy row says.
+                BigDecimal onRecord = lives(policy).stream()
+                        .filter(l -> l.isActiveLife() && l.isMainInsured() && l.getCoverAmount() != null
+                                && l.getCoverAmount().signum() > 0)
+                        .map(PolicyLifeCover::getCoverAmount).findFirst().map(oldSa::min).orElse(oldSa);
+                riskIncrease = newSa.compareTo(onRecord) > 0;
+                coverChange = true;
             }
             case FREQUENCY -> {
                 String frequency = required(body, "frequency", 20).toUpperCase(Locale.ROOT);
@@ -746,7 +908,13 @@ public class ServicingService {
                     + " was paid: the effect on that claim must be reviewed first.";
         } else if (riskIncrease) {
             route = "UNDERWRITING";
-            hold = "A material increase in risk is decided by underwriting.";
+            hold = independentApproval
+                    ? "A material increase in risk is decided by underwriting, then approved by a second person."
+                    : "A material increase in risk is decided by underwriting.";
+        } else if (coverChange && independentApproval) {
+            // NS-30: a change of cover or plan never applies on the requester's word alone.
+            route = "APPROVAL";
+            hold = "A change of cover or plan needs a second person's approval.";
         } else if (backdated || OWNERSHIP.equals(type)) {
             route = "APPROVAL";
             hold = backdated ? "A backdated change needs a second person's approval."
@@ -758,12 +926,21 @@ public class ServicingService {
         }
 
         BigDecimal premiumChange = newPremium.subtract(oldPremium);
+        // NS-30: commission moves only for an intermediary assigned to the policy and eligible on the effective date.
+        Object[] commission = commissionEffect(policy, premiumChange, effective);
+        List<String> approvals = switch (route) {
+            case "UNDERWRITING" -> independentApproval ? List.of("Underwriting", "Second-person approval")
+                    : List.of("Underwriting");
+            case "IMPACT_REVIEW" -> List.of("Impact review");
+            case "APPROVAL" -> List.of("Second-person approval");
+            default -> List.of();
+        };
         ServicingViews.Preview preview = new ServicingViews.Preview(type, effective, backdated, before, after, oldSa,
                 newSa, oldPremium, newPremium, proRata(policy, premiumChange, effective),
-                commissionEffect(policy.getProduct(), premiumChange), reinsuranceEffect(policy.getProduct(), oldSa, newSa,
-                        effective),
+                (BigDecimal) commission[0], reinsuranceEffect(policy.getProduct(), oldSa, newSa, effective),
                 route, hold, premiumChange.signum() == 0 && newSa.compareTo(oldSa) == 0
-                        ? List.of("Endorsement letter") : List.of("Endorsement letter", "Revised policy schedule"));
+                        ? List.of("Endorsement letter") : List.of("Endorsement letter", "Revised policy schedule"),
+                loading, rateVersion, (String) commission[1], approvals, null, null, null, null);
         return new Plan(preview, changes);
     }
 
@@ -809,6 +986,25 @@ public class ServicingService {
                 policy.setPremium(e.newPremium);
                 if (changes.hasNonNull("tier")) {
                     policy.setTier(changes.get("tier").asText());
+                }
+                if (changes.hasNonNull("rateTableVersion")) {
+                    restore.put("rateTableVersion", policy.getRateTableVersion());
+                    policy.setRateTableVersion(changes.get("rateTableVersion").asText());
+                }
+                // NS-30: the covered lives follow the policy, so one sum assured shows everywhere.
+                com.fasterxml.jackson.databind.node.ArrayNode was = restore.putArray("lives");
+                for (JsonNode line : changes.path("lines")) {
+                    PolicyLifeCover life = lives(policy).stream()
+                            .filter(l -> l.getId().equals(line.path("lifeId").asLong()) && l.isActiveLife())
+                            .findFirst().orElse(null);
+                    if (life == null) {
+                        continue;
+                    }
+                    was.addObject().put("lifeId", life.getId())
+                            .put("coverAmount", life.getCoverAmount() == null ? null : life.getCoverAmount().toPlainString())
+                            .put("monthlyPremium", life.getMonthlyPremium().toPlainString());
+                    life.setCoverAmount(new BigDecimal(line.path("coverAmount").asText()));
+                    life.setMonthlyPremium(new BigDecimal(line.path("monthlyPremium").asText()));
                 }
             }
             case FREQUENCY -> policy.setPremiumFrequency(changes.path("frequency").asText());
@@ -989,6 +1185,16 @@ public class ServicingService {
                 return "Owner restored: " + owner.getName() + " (" + owner.getRef() + ").";
             }
             case SUM_ASSURED -> {
+                // NS-30: the covered lives go back with the policy.
+                for (JsonNode life : was.path("lives")) {
+                    PolicyLifeCover row = anyLife(policy, life.path("lifeId").asLong());
+                    row.setCoverAmount(life.hasNonNull("coverAmount") ? new BigDecimal(life.get("coverAmount").asText())
+                            : null);
+                    row.setMonthlyPremium(new BigDecimal(life.path("monthlyPremium").asText()));
+                }
+                if (was.has("rateTableVersion")) {
+                    policy.setRateTableVersion(optional(was, "rateTableVersion"));
+                }
                 if (!made.hasNonNull("tier")) {
                     return "";
                 }
@@ -1980,13 +2186,342 @@ public class ServicingService {
                 RoundingMode.HALF_UP).add(monthlyChange.multiply(BigDecimal.valueOf(wholeMonths)));
     }
 
-    /** The change in monthly commission at the product's renewal rate, when a rule exists. */
-    private BigDecimal commissionEffect(String product, BigDecimal premiumChange) {
+    /**
+     * {change in monthly commission, basis in words}. NS-30: commission moves only when an intermediary is assigned to
+     * the policy on the effective date, is active and appointed, and a rule for the product and their type is in
+     * force; a direct policy has no commission effect at all.
+     */
+    private Object[] commissionEffect(InsurancePolicy policy, BigDecimal premiumChange, LocalDate on) {
+        List<com.nsure.distribution.PolicyAssignment> assigned = em.createQuery("select a from PolicyAssignment a"
+                        + " join fetch a.intermediary where a.policyRef = :ref and a.status = 'APPLIED'"
+                        + " and a.effectiveFrom <= :on and (a.endedOn is null or a.endedOn > :on)",
+                        com.nsure.distribution.PolicyAssignment.class)
+                .setParameter("ref", policy.getRef()).setParameter("on", on).getResultList();
+        com.nsure.distribution.Intermediary intermediary = assigned.stream()
+                .map(com.nsure.distribution.PolicyAssignment::getIntermediary)
+                .filter(i -> com.nsure.distribution.Intermediary.ACTIVE.equals(i.getStatus())
+                        && (i.getAppointmentExpiry() == null || !i.getAppointmentExpiry().isBefore(on)))
+                .findFirst().orElse(null);
+        if (intermediary == null) {
+            return new Object[] {Money.of(BigDecimal.ZERO), "No commission effect: no intermediary is assigned to "
+                    + policy.getRef() + " on " + on + "."};
+        }
         BigDecimal rate = em.createQuery("select r.renewalRatePercent from CommissionRule r where r.product = :p"
-                        + " order by r.effectiveFrom desc", BigDecimal.class)
-                .setParameter("p", product).setMaxResults(1).getResultStream().findFirst().orElse(null);
-        return rate == null ? Money.of(BigDecimal.ZERO)
-                : premiumChange.multiply(rate).divide(HUNDRED, 2, RoundingMode.HALF_UP);
+                        + " and r.intermediaryType = :t and r.effectiveFrom <= :on order by r.effectiveFrom desc",
+                        BigDecimal.class)
+                .setParameter("p", policy.getProduct()).setParameter("t", intermediary.getType())
+                .setParameter("on", on).setMaxResults(1).getResultStream().findFirst().orElse(null);
+        if (rate == null) {
+            return new Object[] {Money.of(BigDecimal.ZERO), "No commission effect: no " + policy.getProduct()
+                    + " commission rule for " + intermediary.getName() + "'s type on " + on + "."};
+        }
+        return new Object[] {premiumChange.multiply(rate).divide(HUNDRED, 2, RoundingMode.HALF_UP),
+                "Renewal commission of " + rate.stripTrailingZeros().toPlainString() + "% for "
+                        + intermediary.getName() + "."};
+    }
+
+    /**
+     * NS-30: the underwriting loading the policy carries: the latest one an applied endorsement recorded, otherwise the
+     * loading of the accepted offer it was issued on, otherwise none.
+     */
+    BigDecimal retainedLoading(InsurancePolicy policy) {
+        BigDecimal later = em.createQuery("select e.loadingPercent from Endorsement e where e.policyRef = :ref"
+                        + " and e.status = 'APPLIED' and e.loadingPercent is not null order by e.id desc",
+                        BigDecimal.class)
+                .setParameter("ref", policy.getRef()).setMaxResults(1).getResultStream().findFirst().orElse(null);
+        if (later != null) {
+            return later;
+        }
+        if (policy.getApplicationRef() == null) {
+            return BigDecimal.ZERO.setScale(2);
+        }
+        return em.createQuery("select c.loadingPercent from UwCase c where c.applicationRef = :app"
+                        + " and c.decision = :terms and c.loadingPercent is not null order by c.id desc", BigDecimal.class)
+                .setParameter("app", policy.getApplicationRef())
+                .setParameter("terms", com.nsure.underwriting.UnderwritingService.ACCEPT_WITH_TERMS)
+                .setMaxResults(1).getResultStream().findFirst().orElse(BigDecimal.ZERO.setScale(2));
+    }
+
+    private BigDecimal activeRiderPremium(InsurancePolicy policy) {
+        return em.createQuery("select r from PolicyRider r where r.policyRef = :ref", PolicyRider.class)
+                .setParameter("ref", policy.getRef()).getResultList().stream().filter(r -> !r.isEnded())
+                .map(PolicyRider::getMonthlyPremium).reduce(BigDecimal.ZERO, BigDecimal::add);
+    }
+
+    /** NS-29: the active plans of the product, in display order. */
+    private List<CoverTier> productPlans(String product) {
+        return em.createQuery("select t from CoverTier t where t.product.name = :product and t.active = true"
+                + " order by t.displayOrder, t.id", CoverTier.class).setParameter("product", product).getResultList();
+    }
+
+    /**
+     * NS-29: {min, max} for a custom sum assured, or null when the product offers fixed plans only. A product's
+     * servicing rule decides; without a decision a product with a single plan may take a custom amount, bounded by the
+     * rule's limits or by the configured defaults around its plan's cover.
+     */
+    private BigDecimal[] customCoverRange(InsurancePolicy policy) {
+        ServicingRule rule = servicingRule(policy.getProduct());
+        List<CoverTier> plans = productPlans(policy.getProduct());
+        boolean allowed = rule.customCoverAllowed != null ? rule.customCoverAllowed : plans.size() == 1;
+        if (!allowed) {
+            return null;
+        }
+        CoverTier plan = pricingPlanOrNull(policy);
+        if (plan == null) {
+            return null;
+        }
+        BigDecimal planCover = Money.of(BigDecimal.valueOf(plan.getCoverAmount()));
+        BigDecimal min = rule.customCoverMin != null ? rule.customCoverMin : defaultCustomMin.min(planCover);
+        BigDecimal max = rule.customCoverMax != null ? rule.customCoverMax : planCover.multiply(defaultCustomMaxMultiple);
+        return new BigDecimal[] {Money.of(min), Money.of(max)};
+    }
+
+    /** The plan a custom amount is priced from: the policy's own, or the product's only plan. */
+    private CoverTier pricingPlan(InsurancePolicy policy) {
+        CoverTier plan = pricingPlanOrNull(policy);
+        if (plan == null) {
+            throw new IllegalArgumentException(policy.getProduct() + " has no plan to price a custom amount from.");
+        }
+        return plan;
+    }
+
+    private CoverTier pricingPlanOrNull(InsurancePolicy policy) {
+        List<CoverTier> plans = productPlans(policy.getProduct());
+        return plans.stream().filter(t -> t.getName().equals(policy.getTier())).findFirst()
+                .orElse(plans.size() == 1 ? plans.get(0) : null);
+    }
+
+    /** The plan premium before loading and riders, its rate version, and each covered life's new cover and premium. */
+    private record Priced(BigDecimal base, String version, com.fasterxml.jackson.databind.node.ArrayNode lines) {
+    }
+
+    /**
+     * NS-30: the authoritative price of the policy's lives on {@code plan} on the effective date, from the plan's rate
+     * table where it has one (each life at its age), or its flat premium. A custom amount scales the main life's
+     * cover and premium from the plan's own rate per unit of cover.
+     */
+    private Priced priceOnPlan(InsurancePolicy policy, CoverTier plan, LocalDate on, BigDecimal custom) {
+        List<PolicyLifeCover> active = lives(policy).stream().filter(PolicyLifeCover::isActiveLife).toList();
+        com.fasterxml.jackson.databind.node.ArrayNode lines = mapper.createArrayNode();
+        List<RateTableService.LifeToPrice> toPrice = active.stream()
+                .map(l -> new RateTableService.LifeToPrice(l.getLifeType(), l.getFullName(), l.getDateOfBirth()))
+                .toList();
+        Optional<RateTableService.PolicyPrice> rated = active.isEmpty() || active.stream()
+                .anyMatch(l -> l.getDateOfBirth() == null) ? Optional.empty() : rates.pricePolicy(plan, toPrice, on);
+        BigDecimal base = BigDecimal.ZERO;
+        if (rated.isPresent()) {
+            List<RateTableService.PricedLife> priced = rated.get().lines();
+            for (int i = 0; i < active.size() && i < priced.size(); i++) {
+                PolicyLifeCover life = active.get(i);
+                BigDecimal cover = priced.get(i).coverAmount();
+                BigDecimal premium = priced.get(i).monthlyPremium();
+                if (custom != null && life.isMainInsured() && cover != null && cover.signum() > 0) {
+                    premium = premium.multiply(custom).divide(cover, 2, RoundingMode.HALF_UP);
+                    cover = custom;
+                }
+                base = base.add(premium);
+                lines.addObject().put("lifeId", life.getId()).put("coverAmount", Money.of(cover).toPlainString())
+                        .put("monthlyPremium", Money.of(premium).toPlainString());
+            }
+            return new Priced(Money.of(base), rated.get().rateTableVersion(), lines);
+        }
+        BigDecimal planCover = Money.of(BigDecimal.valueOf(plan.getCoverAmount()));
+        BigDecimal planPremium = Money.of(BigDecimal.valueOf(plan.getPremium()));
+        BigDecimal mainCover = custom != null ? custom : planCover;
+        BigDecimal mainPremium = custom != null && planCover.signum() > 0
+                ? planPremium.multiply(custom).divide(planCover, 2, RoundingMode.HALF_UP) : planPremium;
+        base = mainPremium;
+        for (PolicyLifeCover life : active) {
+            if (life.isMainInsured()) {
+                lines.addObject().put("lifeId", life.getId()).put("coverAmount", mainCover.toPlainString())
+                        .put("monthlyPremium", mainPremium.toPlainString());
+            } else {
+                base = base.add(life.getMonthlyPremium());
+            }
+        }
+        // A flat-priced plan has no rate table version: the policy keeps none rather than a description.
+        return new Priced(Money.of(base), null, lines);
+    }
+
+    /** NS-31: a stable digest of what was asked, so a confirmation can be matched to its preview. */
+    private static String requestHash(JsonNode changes) {
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(changes.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return java.util.HexFormat.of().formatHex(digest);
+        } catch (java.security.NoSuchAlgorithmException ex) {
+            throw new IllegalStateException(ex);
+        }
+    }
+
+    /**
+     * NS-31: the confirmation names a preview of exactly this request, shown on this policy revision, not expired and
+     * not used before; otherwise it is refused and the change must be previewed again. Returns the preview's ref.
+     */
+    private ServicingRecords.EndorsementPreview lockFreshPreview(InsurancePolicy policy, String previewRef) {
+        if (previewRef == null) {
+            throw new IllegalArgumentException("Preview the change and confirm that preview.");
+        }
+        ServicingRecords.EndorsementPreview p = em.createQuery("select p from EndorsementPreview p where p.ref = :ref",
+                        ServicingRecords.EndorsementPreview.class)
+                .setParameter("ref", previewRef).setLockMode(jakarta.persistence.LockModeType.PESSIMISTIC_WRITE)
+                .getResultStream().findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("Preview " + previewRef + " was not found; preview the"
+                        + " change again."));
+        if (!p.policyRef.equals(policy.getRef())) {
+            throw new IllegalArgumentException("Preview " + previewRef + " is for " + p.policyRef + ", not "
+                    + policy.getRef() + ".");
+        }
+        if (p.usedBy != null) {
+            throw new ConflictException("Preview " + previewRef + " was already confirmed as " + p.usedBy + ".");
+        }
+        if (p.expiresAt.isBefore(LocalDateTime.now())) {
+            throw new ConflictException("Preview " + previewRef + " has expired; preview the change again.");
+        }
+        if (p.policyRevision != policy.getRowVersion()) {
+            throw new ConflictException(policy.getRef() + " has changed since preview " + previewRef
+                    + " was shown; preview the change again.");
+        }
+        return p;
+    }
+
+    /** NS-31: plain names for the endorsement types, so no raw code is shown. */
+    static String typeLabel(String type) {
+        return switch (type) {
+            case PAYER -> "Change of payer";
+            case OWNERSHIP -> "Change of ownership";
+            case SUM_ASSURED -> "Change of cover";
+            case FREQUENCY -> "Change of premium frequency";
+            case ADD_LIFE -> "Add an insured life";
+            case REMOVE_LIFE -> "Remove an insured life";
+            case REPLACE_LIFE -> "Replace an insured life";
+            case CONTACT -> "Change of contact details";
+            case RIDER -> "Add a rider";
+            case BENEFICIARY -> "Add a beneficiary";
+            default -> label(type);
+        };
+    }
+
+    /** NS-27: what a renewal from {@code on} would cost, and why; null {@code endOn} when it cannot renew. */
+    record RenewalTerms(int termYears, LocalDate endOn, BigDecimal premium, BigDecimal loadingPercent,
+            String rateTableVersion, String basis) {
+    }
+
+    /**
+     * NS-27: the renewal terms of a term policy whose cover ends on {@code termEnd}: the same term again (or the
+     * product's first term option), capped at the cessation age, priced on the plan's rates at the ages on the renewal
+     * date with the underwriting loading kept. Nothing is changed.
+     */
+    RenewalTerms renewalTerms(InsurancePolicy policy, LocalDate termEnd) {
+        ServicingRule rule = servicingRule(policy.getProduct());
+        LocalDate on = termEnd.plusDays(1);
+        Integer term = policy.getTermYears();
+        if (term == null && rule.termOptions != null && !rule.termOptions.isBlank()) {
+            term = Integer.valueOf(rule.termOptions.split(",")[0].trim());
+        }
+        if (term == null || term <= 0) {
+            return new RenewalTerms(0, null, policy.getPremium(), null, null, "No term is configured for "
+                    + policy.getProduct() + ", so the policy cannot renew.");
+        }
+        LocalDate end = termEnd.plusYears(term);
+        PolicyLifeCover main = lives(policy).stream().filter(l -> l.isActiveLife() && l.isMainInsured()).findFirst()
+                .orElse(null);
+        String capped = "";
+        if (main != null && main.getDateOfBirth() != null && rule.maxCoverAge > 0) {
+            LocalDate ceases = main.getDateOfBirth().plusYears(rule.maxCoverAge);
+            if (!ceases.isAfter(on)) {
+                return new RenewalTerms(term, null, policy.getPremium(), null, null, main.getFullName()
+                        + " reaches the cover cessation age of " + rule.maxCoverAge + " on " + ceases
+                        + ", so the policy cannot renew.");
+            }
+            if (ceases.isBefore(end)) {
+                end = ceases;
+                capped = " The renewed term ends at the cessation age of " + rule.maxCoverAge + " on " + ceases + ".";
+            }
+        }
+        BigDecimal loading = retainedLoading(policy);
+        CoverTier plan = pricingPlanOrNull(policy);
+        if (plan == null) {
+            return new RenewalTerms(term, end, policy.getPremium(), loading, policy.getRateTableVersion(),
+                    "No plan to re-rate: the current premium of " + Money.text(policy.getPremium()) + " continues."
+                            + capped);
+        }
+        BigDecimal custom = policy.getAmount() != null
+                && policy.getAmount().compareTo(BigDecimal.valueOf(plan.getCoverAmount())) != 0 ? policy.getAmount()
+                : null;
+        Priced priced = priceOnPlan(policy, plan, on, custom);
+        BigDecimal premium = Money.of(priced.base().multiply(BigDecimal.ONE.add(loading.divide(HUNDRED, 6,
+                RoundingMode.HALF_UP))).add(activeRiderPremium(policy)));
+        return new RenewalTerms(term, end, premium, loading, priced.version(), "A further " + term + "-year term on the "
+                + plan.getName() + " plan, priced on " + (priced.version() == null ? "the plan's flat premium"
+                        : "rate table " + priced.version()) + " at the ages on " + on
+                + (loading.signum() == 0 ? "" : ", keeping the " + loading.stripTrailingZeros().toPlainString()
+                        + "% underwriting loading") + "." + capped);
+    }
+
+    /** NS-27: whether the product's policies renew at the end of their term, and how far ahead (days) or -1. */
+    int renewalLeadDays(String product) {
+        ServicingRule rule = servicingRule(product);
+        return rule.renewalAllowed ? rule.renewalLeadDays : -1;
+    }
+
+    // ── effective-date work (Nsure 08) ────────────────────────────────────────────────────────────
+
+    /** Approved endorsements whose effective date has come, oldest first. */
+    @Transactional(readOnly = true)
+    public List<String> dueEndorsements(LocalDate today) {
+        return em.createQuery("select e.ref from Endorsement e where e.status = :s and e.effectiveDate <= :today"
+                        + " order by e.effectiveDate, e.id", String.class)
+                .setParameter("s", SCHEDULED).setParameter("today", today).getResultList();
+    }
+
+    /**
+     * Applies one scheduled endorsement on its date, in the caller's transaction, under the policy lock. It is applied
+     * only as approved: a policy no longer in force, or a price that would now differ, is refused (the due-work run
+     * puts it in the exception queue) and nothing changes.
+     */
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+    public String applyScheduled(String ref, String actor) {
+        Endorsement e = em.createQuery("select e from Endorsement e where e.ref = :ref", Endorsement.class)
+                .setParameter("ref", ref).getResultStream().findFirst()
+                .orElseThrow(() -> new NotFoundException("Endorsement " + ref + " not found"));
+        InsurancePolicy policy = workflow.policy(e.policyRef);
+        em.lock(policy, jakarta.persistence.LockModeType.PESSIMISTIC_WRITE);
+        em.refresh(e);
+        if (!SCHEDULED.equals(e.status)) {
+            return ref + " is " + e.status.toLowerCase(Locale.ROOT).replace('_', ' ') + "; nothing to do";
+        }
+        if (e.effectiveDate.isAfter(com.nsure.common.BusinessTime.today())) {
+            return ref + " is not due until " + e.effectiveDate;
+        }
+        JsonNode changes = read(e.changesJson);
+        Plan plan = plan(policy, changes, null);
+        if (plan.preview.newPremium().compareTo(e.newPremium) != 0
+                || plan.preview.newSumAssured().compareTo(e.newSumAssured) != 0) {
+            throw new ConflictException(ref + " was approved at " + Money.text(e.newPremium) + " for "
+                    + Money.text(e.newSumAssured) + " but would now be " + Money.text(plan.preview.newPremium())
+                    + " for " + Money.text(plan.preview.newSumAssured()) + "; it was not applied.");
+        }
+        e.status = APPLIED;
+        apply(policy, e, changes, actor);
+        return ref + " applied to " + policy.getRef();
+    }
+
+    /**
+     * NS-30: the sum assured in force on {@code day}: the current one, wound back through every cover change applied
+     * with a later effective date. Claims on an earlier event date are assessed on the cover then in force.
+     */
+    @Transactional(readOnly = true)
+    public BigDecimal sumAssuredOn(String policyRef, LocalDate day) {
+        InsurancePolicy policy = workflow.policy(policyRef);
+        BigDecimal amount = policy.getAmount();
+        for (Endorsement e : em.createQuery("select e from Endorsement e where e.policyRef = :ref and e.type = :t"
+                        + " and e.status = 'APPLIED' and e.effectiveDate > :day order by e.effectiveDate desc, e.id desc",
+                        Endorsement.class)
+                .setParameter("ref", policyRef).setParameter("t", SUM_ASSURED).setParameter("day", day).getResultList()) {
+            amount = e.oldSumAssured;
+        }
+        return amount;
     }
 
     /** The change in sum assured ceded under the treaty in force for the product. */
@@ -2164,7 +2699,8 @@ public class ServicingService {
                 e.type, e.effectiveDate, e.backdated, e.status, e.reason, e.beforeSummary, e.afterSummary,
                 e.oldSumAssured, e.newSumAssured, e.oldPremium, e.newPremium, e.premiumAdjustment, e.commissionEffect,
                 e.reinsuranceEffect, e.holdReason, e.requestedBy, e.requestedAt, e.decidedBy, e.decidedAt,
-                e.decisionNote, e.appliedAt);
+                e.decisionNote, e.appliedAt, e.previewRef, e.loadingPercent, e.rateTableVersion, e.underwrittenBy,
+                e.underwrittenAt, e.underwritingNote, typeLabel(e.type));
     }
 
     private ServicingViews.BenefitEventView benefitView(BenefitEvent b) {
