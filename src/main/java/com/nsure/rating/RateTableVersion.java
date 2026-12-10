@@ -54,6 +54,8 @@ public class RateTableVersion {
         this.validFrom = validFrom;
         this.createdBy = createdBy;
         this.changeSummary = changeSummary;
+        this.createdAt = java.time.LocalDateTime.now();
+        this.contentAt = this.createdAt;
     }
 
     public Long getId() {
@@ -137,6 +139,27 @@ public class RateTableVersion {
     @Column(name = "updated_at")
     private java.time.LocalDateTime updatedAt;
 
+    /** NS-10: when the draft was created and when its rates were last written (server clock). */
+    @Column(name = "created_at", updatable = false)
+    private java.time.LocalDateTime createdAt;
+
+    @Column(name = "content_at")
+    private java.time.LocalDateTime contentAt;
+
+    /** NS-10: the recorded notice the approval relied on, the notice period applied, and any approved exception. */
+    @Column(name = "notice_id")
+    private Long noticeId;
+
+    @Column(name = "notice_days")
+    private Integer noticeDays;
+
+    @Column(name = "notice_exception_id")
+    private Long noticeExceptionId;
+
+    /** NS-10: the unique key of this version's one publication event. */
+    @Column(name = "published_event_key", length = 100, unique = true)
+    private String publishedEventKey;
+
     /** E-28: only DRAFT, PENDING_APPROVAL and REJECTED versions are mutable; PUBLISHED and SUPERSEDED never. */
     public boolean isEditable() {
         return DRAFT.equals(status) || REJECTED.equals(status);
@@ -150,6 +173,7 @@ public class RateTableVersion {
         this.rejectionReason = null;
         this.changeSummary = summary;
         this.createdBy = by;
+        this.contentAt = java.time.LocalDateTime.now();
         touch();
     }
 
@@ -160,17 +184,21 @@ public class RateTableVersion {
         touch();
     }
 
-    void approve(String by, LocalDate effective, LocalDate notice, String override) {
+    void approve(String by, LocalDate effective, RateNotice notice, Integer days, Long exceptionId, String override) {
         this.approvedBy = by;
         this.approvedAt = java.time.LocalDateTime.now();
         this.effectiveFrom = effective;
-        this.noticeIssuedAt = notice;
+        this.noticeIssuedAt = notice == null ? null : notice.getIssuedOn();
+        this.noticeId = notice == null ? null : notice.getId();
+        this.noticeDays = days;
+        this.noticeExceptionId = exceptionId;
         this.overrideReason = override;
         this.status = SCHEDULED;
         touch();
     }
 
-    void publish(LocalDate on) {
+    void publish(LocalDate on, String eventKey) {
+        this.publishedEventKey = eventKey;
         this.validFrom = on;
         this.validTo = null;
         this.status = PUBLISHED;
@@ -229,5 +257,30 @@ public class RateTableVersion {
 
     public java.time.LocalDateTime getUpdatedAt() {
         return updatedAt;
+    }
+
+    public java.time.LocalDateTime getCreatedAt() {
+        return createdAt;
+    }
+
+    /** When the rates were last written; a notice cannot predate it. */
+    public java.time.LocalDateTime getContentAt() {
+        return contentAt != null ? contentAt : createdAt != null ? createdAt : updatedAt;
+    }
+
+    public Long getNoticeId() {
+        return noticeId;
+    }
+
+    public Integer getNoticeDays() {
+        return noticeDays;
+    }
+
+    public Long getNoticeExceptionId() {
+        return noticeExceptionId;
+    }
+
+    public String getPublishedEventKey() {
+        return publishedEventKey;
     }
 }

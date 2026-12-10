@@ -89,6 +89,12 @@ public final class Events {
     public static final String PRODUCT_ACTIVATED = "ProductActivated";
     /** configRef, code, name, version, status (the status it moved to), withdrawnBy. No longer active: stops new sales. */
     public static final String PRODUCT_WITHDRAWN = "ProductWithdrawn";
+    /**
+     * eventKey (rate-version-published:{label}, unique), rateTable, version, product, plan, effectiveFrom, approvedBy,
+     * noticeId, noticeExceptionId. An approved rate version went live for new business; in-force policies keep their
+     * premiums (NS-10).
+     */
+    public static final String RATE_VERSION_PUBLISHED = "RateVersionPublished";
 
     // Individual new business (spec IL01).
     public static final String APPLICATION_SUBMITTED = "ApplicationSubmitted";

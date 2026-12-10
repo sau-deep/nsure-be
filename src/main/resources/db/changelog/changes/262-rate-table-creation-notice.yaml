@@ -1,0 +1,130 @@
+databaseChangeLog:
+  # Nsure 03 (UI test report 2026-12-07: NS-09, NS-10, NS-11). There was no way to create a rate table (only the eight
+  # seeded tables could be edited), the 90-day re-rate notice was a date typed at approval (accepted three months
+  # before the draft existed), and the approve button was offered to the version's author.
+  #
+  # A rate table is now created with its first draft: one table per product plan (unique tier), with its currency and
+  # the main insured cover it is priced for. Each version records when it was created and when its rates were last
+  # written. Notice is server-recorded evidence tied to one version's exact rates (content hash), and an exception to
+  # the notice period is a separate request decided by Compliance. Publication records a unique event key per version.
+  - changeSet:
+      id: 262-rate-table-header
+      author: nsure
+      changes:
+        - addColumn:
+            tableName: ins_rate_table
+            columns:
+              - column: {name: currency, type: varchar(3), defaultValue: BWP, constraints: {nullable: false}}
+              - column: {name: cover_basis, type: "decimal(12,2)"}
+              - column: {name: created_by, type: varchar(100)}
+              - column: {name: created_at, type: timestamp(6)}
+        - addUniqueConstraint:
+            tableName: ins_rate_table
+            columnNames: tier_id
+            constraintName: uk_ins_rate_table_tier
+        - addColumn:
+            tableName: ins_rate_table_version
+            columns:
+              - column: {name: created_at, type: timestamp(6)}
+              - column: {name: content_at, type: timestamp(6)}
+              - column: {name: notice_id, type: bigint}
+              - column: {name: notice_days, type: int}
+              - column: {name: notice_exception_id, type: bigint}
+              - column: {name: published_event_key, type: varchar(100)}
+        - addUniqueConstraint:
+            tableName: ins_rate_table_version
+            columnNames: published_event_key
+            constraintName: uk_ins_rate_version_event_key
+        - sql:
+            comment: Existing versions were created and last written no later than their last recorded change.
+            sql: |
+              UPDATE ins_rate_table_version
+                 SET created_at = COALESCE(updated_at, submitted_at, CURRENT_TIMESTAMP),
+                     content_at = COALESCE(updated_at, submitted_at, CURRENT_TIMESTAMP);
+              UPDATE ins_rate_table_version
+                 SET published_event_key = CONCAT('rate-version-published:', CAST(id AS CHAR(20)))
+               WHERE status IN ('PUBLISHED', 'SUPERSEDED');
+  - changeSet:
+      id: 262-rate-notice
+      author: nsure
+      changes:
+        - createTable:
+            tableName: ins_rate_notice
+            columns:
+              - column: {name: id, type: bigint, autoIncrement: true, constraints: {primaryKey: true, nullable: false, primaryKeyName: pk_ins_rate_notice}}
+              - column: {name: version_id, type: bigint, constraints: {nullable: false}}
+              - column: {name: content_hash, type: varchar(64), constraints: {nullable: false}}
+              - column: {name: evidence_ref, type: varchar(60), constraints: {nullable: false}}
+              - column: {name: channel, type: varchar(20), constraints: {nullable: false}}
+              - column: {name: issued_on, type: date, constraints: {nullable: false}}
+              - column: {name: recorded_by, type: varchar(100), constraints: {nullable: false}}
+              - column: {name: recorded_by_id, type: bigint}
+              - column: {name: recorded_at, type: timestamp(6), constraints: {nullable: false}}
+        - addUniqueConstraint:
+            tableName: ins_rate_notice
+            columnNames: version_id, content_hash
+            constraintName: uk_ins_rate_notice_content
+        - addForeignKeyConstraint:
+            baseTableName: ins_rate_notice
+            baseColumnNames: version_id
+            referencedTableName: ins_rate_table_version
+            referencedColumnNames: id
+            constraintName: fk_ins_rate_notice_version
+        - createTable:
+            tableName: ins_rate_notice_exception
+            columns:
+              - column: {name: id, type: bigint, autoIncrement: true, constraints: {primaryKey: true, nullable: false, primaryKeyName: pk_ins_rate_notice_exception}}
+              - column: {name: version_id, type: bigint, constraints: {nullable: false}}
+              - column: {name: content_hash, type: varchar(64), constraints: {nullable: false}}
+              - column: {name: reason, type: varchar(1000), constraints: {nullable: false}}
+              - column: {name: status, type: varchar(20), constraints: {nullable: false}}
+              - column: {name: requested_by, type: varchar(100), constraints: {nullable: false}}
+              - column: {name: requested_at, type: timestamp(6), constraints: {nullable: false}}
+              - column: {name: decided_by, type: varchar(100)}
+              - column: {name: decided_at, type: timestamp(6)}
+              - column: {name: decision_note, type: varchar(1000)}
+              - column: {name: lock_version, type: int, defaultValueNumeric: 0, constraints: {nullable: false}}
+        - addForeignKeyConstraint:
+            baseTableName: ins_rate_notice_exception
+            baseColumnNames: version_id
+            referencedTableName: ins_rate_table_version
+            referencedColumnNames: id
+            constraintName: fk_ins_rate_notice_exc_version
+        - createIndex:
+            tableName: ins_rate_notice_exception
+            indexName: ix_ins_rate_notice_exc_version
+            columns:
+              - column: {name: version_id}
+              - column: {name: status}
+  - changeSet:
+      id: 262-rate-notice-controls
+      author: nsure
+      changes:
+        - sql:
+            comment: >-
+              How late a notice may be recorded after the date it says it was issued. Combined with "not before the
+              rates were written" and "not after today", a typed issue date can no longer move the notice window back.
+            sql: |
+              INSERT INTO operational_control
+                (control_key, name, description, control_type, enabled, numeric_value, fail_mode, min_value, max_value, requires_reason)
+              SELECT 'rate.notice_record_days', 'Re-rate notice recording window',
+                     'Days after issue within which a re-rate notice must be recorded with its evidence.',
+                     'DURATION', TRUE, 5, 'CLOSED', 0, 30, TRUE
+              WHERE NOT EXISTS (SELECT 1 FROM operational_control WHERE control_key = 'rate.notice_record_days');
+  - changeSet:
+      id: 262-rate-notice-exception-permission
+      author: nsure
+      changes:
+        - sql:
+            comment: >-
+              Deciding an exception to the re-rate notice period belongs to Compliance, never to the Super Admin who
+              may also approve the rate version (as NS-03 did for release sign-offs).
+            sql: |
+              INSERT INTO app_permission (permission_group, code, entity_name, action_name, can_maker_checker, function_name)
+              SELECT 'rating', 'APPROVE_RATE_NOTICE_EXCEPTION', 'RATE_NOTICE_EXCEPTION', 'APPROVE', TRUE,
+                     'Approve or reject an exception to the re-rate notice period requested by someone else'
+              WHERE NOT EXISTS (SELECT 1 FROM app_permission WHERE code = 'APPROVE_RATE_NOTICE_EXCEPTION');
+              INSERT INTO app_role_permission (role_id, permission_id)
+              SELECT r.id, p.id FROM app_role r JOIN app_permission p ON p.code = 'APPROVE_RATE_NOTICE_EXCEPTION'
+              WHERE r.name = 'Compliance & Auditor'
+                AND NOT EXISTS (SELECT 1 FROM app_role_permission x WHERE x.role_id = r.id AND x.permission_id = p.id);

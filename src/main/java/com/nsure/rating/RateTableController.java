@@ -43,6 +43,41 @@ public class RateTableController {
         return rates.list();
     }
 
+    /**
+     * NS-09: {product, plan, currency?, coverBasis, rows?: [{lifeType, ageFrom, ageTo, coverAmount, monthlyPremium}],
+     * csv?}. Creates the plan's table with draft v1 (rate.write, CREATE_RATE_TABLE). Nothing is live until approved.
+     */
+    @PostMapping
+    public ResponseEntity<RateTableViews.Detail> create(@RequestBody RateTableViews.Create body) {
+        RateTableViews.Detail created = versions.create(body);
+        return ResponseEntity.created(java.net.URI.create("/admin/rate-tables/" + created.ref())).body(created);
+    }
+
+    /** NS-10: {evidenceRef, channel?, issuedOn?}: records the written notice of a re-rate for the version's rates. */
+    @PostMapping("/{ref}/versions/{v}/notice")
+    public RateTableViews.Detail notice(@PathVariable String ref, @PathVariable int v,
+            @RequestBody(required = false) JsonNode body) {
+        return versions.recordNotice(ref, v, text(body, "evidenceRef"), text(body, "channel"), date(body, "issuedOn"));
+    }
+
+    /** NS-10: {reason}: asks Compliance for an exception to the notice period for a submitted re-rate. */
+    @PostMapping("/{ref}/versions/{v}/notice-exception")
+    public RateTableViews.Detail requestNoticeException(@PathVariable String ref, @PathVariable int v,
+            @RequestBody(required = false) JsonNode body) {
+        return versions.requestNoticeException(ref, v, text(body, "reason"));
+    }
+
+    /** NS-10: {approve, note}: Compliance decides the requested exception (APPROVE_RATE_NOTICE_EXCEPTION). */
+    @PostMapping("/{ref}/versions/{v}/notice-exception/decision")
+    public RateTableViews.Detail decideNoticeException(@PathVariable String ref, @PathVariable int v,
+            @RequestBody(required = false) JsonNode body) {
+        if (body == null || !body.has("approve") || !body.get("approve").isBoolean()) {
+            throw new com.nsure.common.exception.InvalidFieldException("approve", "Say whether you approve (true) or"
+                    + " reject (false) the exception.");
+        }
+        return versions.decideNoticeException(ref, v, body.get("approve").asBoolean(), text(body, "note"));
+    }
+
     /** The table, its version history and one version's grid (the live one unless {@code version} is given). */
     @GetMapping("/{ref}")
     public RateTableViews.Detail detail(@PathVariable String ref, @RequestParam(required = false) Integer version) {
@@ -78,7 +113,10 @@ public class RateTableController {
         return versions.submit(ref, v);
     }
 
-    /** {effectiveFrom?, noticeIssuedAt?, overrideReason?}. */
+    /**
+     * {effectiveFrom?, overrideReason?}. A re-rate relies on the notice recorded for the version (NS-10); a
+     * noticeIssuedAt in the body is refused. overrideReason is only for a break-glass self-publish.
+     */
     @PostMapping("/{ref}/versions/{v}/approve")
     public RateTableViews.Detail approve(@PathVariable String ref, @PathVariable int v,
             @RequestBody(required = false) JsonNode body) {

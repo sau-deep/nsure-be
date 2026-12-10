@@ -276,9 +276,15 @@ class ProductReleaseApiTest {
         mockMvc.perform(post("/portfolio/product-configs/" + ref + "/golden-cases/"
                         + ((Number) JsonPath.read(revised, "$.id")).longValue() + "/approve").with(signedIn("actuary", "password")))
                 .andExpect(status().isOk());
-        mockMvc.perform(post("/admin/rate-tables/RT-00001/versions/2/approve").with(signedIn("actuary", "password"))
-                        .contentType(MediaType.APPLICATION_JSON).content(approve))
+        // A re-rate needs written notice recorded on the version (NS-10); it then takes effect after the notice period.
+        mockMvc.perform(json(post("/admin/rate-tables/RT-00001/versions/2/notice"), "configurator",
+                        "{\"evidenceRef\":\"LTR-RT1-GOLDEN\",\"channel\":\"LETTER\",\"issuedOn\":\"" + com.nsure.common.BusinessTime.today() + "\"}"))
                 .andExpect(status().isOk());
+        mockMvc.perform(post("/admin/rate-tables/RT-00001/versions/2/approve").with(signedIn("actuary", "password"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"effectiveFrom\":\"" + com.nsure.common.BusinessTime.today().plusDays(90) + "\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.versions[0].status").value("SCHEDULED"));
     }
 
     @Test

@@ -581,3 +581,6 @@ databaseChangeLog:
   - include:
       file: changes/261-release-integrity.yaml
       relativeToChangelogFile: true
+  - include:
+      file: changes/262-rate-table-creation-notice.yaml
+      relativeToChangelogFile: true

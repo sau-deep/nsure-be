@@ -22,6 +22,9 @@ class RateTableApiTest {
     @Autowired
     private MockMvc mockMvc;
 
+    @Autowired
+    private RateVersionService versions;
+
     @Test
     void seededTablesFollowTheDemoServerFormat() throws Exception {
         mockMvc.perform(get("/admin/rate-tables").with(signedIn("admin", "password")))
@@ -86,13 +89,33 @@ class RateTableApiTest {
         mockMvc.perform(post("/admin/rate-tables/RT-00004/versions/2/approve").with(signedIn("actuary", "password")))
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.message").value(Matchers.startsWith("A re-rate needs 90 days' written notice")));
+        // NS-10: a notice date typed at approval (here 91 days before the draft existed) is refused outright.
         mockMvc.perform(post("/admin/rate-tables/RT-00004/versions/2/approve")
                         .with(signedIn("actuary", "password"))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"noticeIssuedAt\":\"" + java.time.LocalDate.now().minusDays(91) + "\"}"))
+                .andExpect(status().isBadRequest());
+        // The notice is recorded with its evidence; the period then runs from its issue date.
+        java.time.LocalDate today = com.nsure.common.BusinessTime.today();
+        mockMvc.perform(post("/admin/rate-tables/RT-00004/versions/2/notice")
+                        .with(signedIn("configurator", "password"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"evidenceRef\":\"LTR-RT4-0001\",\"channel\":\"LETTER\"}"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.versions[0].status").value("PUBLISHED"))
+                .andExpect(jsonPath("$.versions[0].notice.issuedOn").value(today.toString()))
+                .andExpect(jsonPath("$.versions[0].earliestEffectiveFrom").value(today.plusDays(90).toString()));
+        mockMvc.perform(post("/admin/rate-tables/RT-00004/versions/2/approve")
+                        .with(signedIn("actuary", "password"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"effectiveFrom\":\"" + today.plusDays(90) + "\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.versions[0].status").value("SCHEDULED"))
                 .andExpect(jsonPath("$.versions[0].approvedBy").value("actuary"))
+                .andExpect(jsonPath("$.versions[1].status").value("PUBLISHED"));
+        // E-25: the daily job publishes it on its effective business date.
+        org.assertj.core.api.Assertions.assertThat(versions.publishDue(today.plusDays(90))).containsExactly("RT-00004-v2");
+        mockMvc.perform(get("/admin/rate-tables/RT-00004").with(signedIn("admin", "password")))
+                .andExpect(jsonPath("$.versions[0].status").value("PUBLISHED"))
                 .andExpect(jsonPath("$.versions[1].status").value("SUPERSEDED"))
                 .andExpect(jsonPath("$.versions[1].validTo").value(Matchers.not("")));
 
@@ -129,7 +152,7 @@ class RateTableApiTest {
         mockMvc.perform(post("/admin/rate-tables/RT-00004/versions/3/approve")
                         .with(signedIn("actuary", "password"))
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"noticeIssuedAt\":\"" + java.time.LocalDate.now().minusDays(91) + "\"}"))
+                        .content("{\"effectiveFrom\":\"" + today.plusDays(180) + "\"}"))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.message").value("You authored this rate version, so you cannot also publish it. "
                         + "A second approver must action it."));

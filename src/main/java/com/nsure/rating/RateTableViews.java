@@ -23,7 +23,10 @@ public final class RateTableViews {
             String validFrom,
             int rows,
             List<String> lifeTypes,
-            BigDecimal fromPremium
+            BigDecimal fromPremium,
+            // NS-09: the table's currency and the status of its newest version (a new table may have only a draft).
+            String currency,
+            String latestStatus
     ) {
     }
 
@@ -39,7 +42,11 @@ public final class RateTableViews {
             boolean active,
             List<LifeRule> rules,
             Grid version,
-            List<VersionSummary> versions
+            List<VersionSummary> versions,
+            // NS-09: declared when the table was created.
+            String currency,
+            BigDecimal coverBasis,
+            String createdBy
     ) {
     }
 
@@ -65,8 +72,39 @@ public final class RateTableViews {
             String rejectionReason,
             String overrideReason,
             // E-30: the optimistic-concurrency token for PATCH .../cells.
-            String updatedAt
+            String updatedAt,
+            // NS-10: when the draft was created and its rates last written (insurer's wall clock).
+            String createdAt,
+            String contentAt,
+            // NS-10: a re-rate (the table already has a published version) needs notice; the period in days.
+            boolean reRate,
+            int noticeDays,
+            Notice notice,
+            NoticeExceptionView noticeException,
+            // The earliest effective date an approval may choose now; empty while notice is missing.
+            String earliestEffectiveFrom,
+            // NS-11: what the signed-in user may do with this version, and why the rest is blocked.
+            List<String> permittedActions,
+            Map<String, String> blockedActions
     ) {
+    }
+
+    /** NS-10: the recorded notice for this version's current rates (null when none). */
+    public record Notice(Long id, String evidenceRef, String channel, String issuedOn, String recordedBy,
+            String recordedAt) {
+    }
+
+    /** NS-10: the latest notice exception for this version's current rates. */
+    public record NoticeExceptionView(Long id, String status, String reason, String requestedBy, String requestedAt,
+            String decidedBy, String decidedAt, String decisionNote) {
+    }
+
+    /**
+     * NS-09: a new table for an existing product plan with its first draft, given as rows or as the canonical CSV.
+     * currency defaults to the installation's; coverBasis is the main insured cover the rates are priced for.
+     */
+    public record Create(String product, String plan, String currency, BigDecimal coverBasis, List<RowInput> rows,
+            String csv) {
     }
 
     /** One version's rates, pivoted: age bands down, life types across. */

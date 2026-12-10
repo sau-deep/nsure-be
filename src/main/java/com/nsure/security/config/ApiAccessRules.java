@@ -349,6 +349,11 @@ public final class ApiAccessRules {
             // ── rate tables (Actuary, Product Configurator): function code or capability ───────────────
             rule(GET, "/admin/rate-tables", anyOf("READ_RATE_TABLE")),
             rule(GET, "/admin/rate-tables/*", anyOf("READ_RATE_TABLE")),
+            // NS-09: a new table with its first draft; NS-10: notice evidence and Compliance-decided exceptions.
+            rule(POST, "/admin/rate-tables", anyOf("CREATE_RATE_TABLE")),
+            rule(POST, "/admin/rate-tables/*/versions/*/notice", anyOf("UPDATE_RATE_TABLE")),
+            rule(POST, "/admin/rate-tables/*/versions/*/notice-exception", anyOf("UPDATE_RATE_TABLE", "PUBLISH_RATE_TABLE")),
+            rule(POST, "/admin/rate-tables/*/versions/*/notice-exception/decision", anyOf("APPROVE_RATE_NOTICE_EXCEPTION")),
             rule(PUT, "/admin/rate-tables/*/grid", anyOf("UPDATE_RATE_TABLE")),
             // Spec 11 §8: the version workflow. rate.write builds and submits; rate.publish approves (Actuary only).
             rule(GET, "/admin/rate-tables/*/versions/*/grid", anyOf("READ_RATE_TABLE")),

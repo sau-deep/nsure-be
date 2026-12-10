@@ -11,6 +11,7 @@ public enum ControlKey {
     CLAIM_STP_REQUIRES_VERIFIED_PAYOUT("claim.stp_requires_verified_payout", "TOGGLE"),
     RATE_FOUR_EYES("rate.four_eyes", "TOGGLE"),
     RATE_NOTICE_DAYS("rate.notice_days", "DURATION"),
+    RATE_NOTICE_RECORD_DAYS("rate.notice_record_days", "DURATION"),
     POLICY_PAYMENT_WINDOW_HOURS("policy.payment_window_hours", "DURATION"),
     DECLARATION_OTP_MAX_ATTEMPTS("declaration.otp_max_attempts", "THRESHOLD"),
     DECLARATION_OTP_LOCK_MINUTES("declaration.otp_lock_minutes", "DURATION"),
